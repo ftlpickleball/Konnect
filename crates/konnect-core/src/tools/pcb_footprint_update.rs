@@ -1287,6 +1287,16 @@ fn validate_user_text(text: &konnect_sexp::SexpNode) -> Result<()> {
                 saw_effects = true;
                 validate_user_text_effects(clause)?;
             }
+            "unlocked" => {
+                if !matches!(
+                    clause.get(1).and_then(konnect_sexp::SexpNode::as_str),
+                    Some("yes" | "no")
+                ) {
+                    bail!("fp_text user 'unlocked' must be yes or no");
+                }
+            }
+            // Outline-font glyph cache; KiCad regenerates it from the face.
+            "render_cache" => {}
             unsupported => {
                 bail!("fp_text user clause '{unsupported}' is not supported losslessly");
             }
@@ -1311,11 +1321,20 @@ fn validate_user_text_effects(effects: &konnect_sexp::SexpNode) -> Result<()> {
         let tag = clause
             .head()
             .context("fp_text user effects contain an unsupported atom")?;
-        if tag != "font" {
-            bail!("fp_text user effects clause '{tag}' is not supported losslessly");
-        }
-        if font.replace(clause).is_some() {
-            bail!("fp_text user contains duplicate font clauses");
+        match tag {
+            "font" => {
+                if font.replace(clause).is_some() {
+                    bail!("fp_text user contains duplicate font clauses");
+                }
+            }
+            "justify" => {
+                for value in clause.children().unwrap_or_default().iter().skip(1) {
+                    if !matches!(value.as_str(), Some("left" | "right" | "top" | "bottom")) {
+                        bail!("fp_text user justify {:?} is not supported losslessly", value.as_str());
+                    }
+                }
+            }
+            _ => bail!("fp_text user effects clause '{tag}' is not supported losslessly"),
         }
     }
     let font = font.context("fp_text user effects are missing the font clause")?;
@@ -1362,6 +1381,15 @@ fn validate_user_text_effects(effects: &konnect_sexp::SexpNode) -> Result<()> {
                     bail!("fp_text user font thickness must be finite and positive");
                 }
                 thickness = Some(value);
+            }
+            "face" => {
+                if clause
+                    .get(1)
+                    .and_then(konnect_sexp::SexpNode::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    bail!("fp_text user font face must name a font");
+                }
             }
             unsupported => {
                 bail!("fp_text user font clause '{unsupported}' is not supported losslessly");
@@ -1963,6 +1991,7 @@ pub(crate) fn mirror_graphic(
             layer,
             size,
             stroke_width_mm,
+            style,
         } => Graphic::Text {
             text: text.clone(),
             position: point(*position),
@@ -1970,6 +1999,7 @@ pub(crate) fn mirror_graphic(
             layer: flip_layer_name(layer)?,
             size: *size,
             stroke_width_mm: *stroke_width_mm,
+            style: style.clone(),
         },
     })
 }
@@ -2117,6 +2147,9 @@ fn normalized_items(
                     if let Some(angle) = stack.angle.as_mut() {
                         angle.value_degrees = normalized_degrees(angle.value_degrees);
                     }
+                    for layer in &mut stack.copper_layers {
+                        layer.custom_shapes.iter_mut().for_each(normalize_shape);
+                    }
                     stack.layers.sort_unstable();
                     if stack.drill.as_ref().is_some_and(|drill| {
                         drill.start_layer == kiapi::board::types::BoardLayer::BlUndefined as i32
@@ -2189,48 +2222,7 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
                 Some(
                     kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).map(
                         |mut shape| {
-                            shape.id = None;
-                            shape.net = None;
-                            shape.parent = None;
-                            shape.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
-                            if let Some(graphic) = shape.shape.as_mut() {
-                                if let Some(stroke) = graphic
-                                    .attributes
-                                    .as_mut()
-                                    .and_then(|attributes| attributes.stroke.as_mut())
-                                {
-                                    if matches!(
-                                        stroke.style(),
-                                        kiapi::common::types::StrokeLineStyle::SlsUnknown
-                                            | kiapi::common::types::StrokeLineStyle::SlsDefault
-                                            | kiapi::common::types::StrokeLineStyle::SlsSolid
-                                    ) {
-                                        stroke.style =
-                                            kiapi::common::types::StrokeLineStyle::SlsSolid as i32;
-                                    }
-                                    stroke.color = None;
-                                }
-                                if let Some(
-                                    kiapi::common::types::graphic_shape::Geometry::Polygon(polyset),
-                                ) = graphic.geometry.as_mut()
-                                {
-                                    normalize_polyset(polyset);
-                                }
-                                if let Some(
-                                    kiapi::common::types::graphic_shape::Geometry::Rectangle(
-                                        rectangle,
-                                    ),
-                                ) = graphic.geometry.as_mut()
-                                {
-                                    if rectangle
-                                        .corner_radius
-                                        .as_ref()
-                                        .is_some_and(|radius| radius.value_nm == 0)
-                                    {
-                                        rectangle.corner_radius = None;
-                                    }
-                                }
-                            }
+                            normalize_shape(&mut shape);
                             shape.encode_to_vec()
                         },
                     ),
@@ -2252,6 +2244,43 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
         .collect::<std::result::Result<Vec<_>, _>>()?;
     graphics.sort();
     Ok(graphics)
+}
+
+/// Strip what KiCad reports on a shape but the typed rebuild never sets.
+fn normalize_shape(shape: &mut kiapi::board::types::BoardGraphicShape) {
+    use kiapi::common::types::{graphic_shape::Geometry, StrokeLineStyle};
+    shape.id = None;
+    shape.net = None;
+    shape.parent = None;
+    shape.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
+    let Some(graphic) = shape.shape.as_mut() else {
+        return;
+    };
+    if let Some(stroke) = graphic
+        .attributes
+        .as_mut()
+        .and_then(|attributes| attributes.stroke.as_mut())
+    {
+        if matches!(
+            stroke.style(),
+            StrokeLineStyle::SlsUnknown | StrokeLineStyle::SlsDefault | StrokeLineStyle::SlsSolid
+        ) {
+            stroke.style = StrokeLineStyle::SlsSolid as i32;
+        }
+        stroke.color = None;
+    }
+    match graphic.geometry.as_mut() {
+        Some(Geometry::Polygon(polyset)) => normalize_polyset(polyset),
+        Some(Geometry::Rectangle(rectangle))
+            if rectangle
+                .corner_radius
+                .as_ref()
+                .is_some_and(|radius| radius.value_nm == 0) =>
+        {
+            rectangle.corner_radius = None;
+        }
+        _ => {}
+    }
 }
 
 /// KiCad reports angles folded into [0, 360); round off float noise from the fold.
@@ -2378,6 +2407,7 @@ mod tests {
                     layer,
                     size,
                     stroke_width_mm,
+                    ..
                 } if text == "${REFERENCE}"
                     && *position == (0.0, 1.5)
                     && *rotation == 0.0
@@ -3619,23 +3649,92 @@ mod tests {
         assert!(error.to_string().contains("pad_prop_unknown"), "{error:#}");
     }
 
+    /// KiCad-authored user text with an outline font, justification and
+    /// keep-upright off (the IM66D130M `${REFERENCE}` shape) must rebuild exactly.
+    #[test]
+    fn user_text_font_face_justify_and_unlocked_are_carried() {
+        let source = LIBRARY_FOOTPRINT
+            .replacen(
+                "(at 0 1.5 0) (layer \"F.Fab\")",
+                "(at 0 1.5 30) (unlocked yes) (layer \"F.Fab\")",
+                1,
+            )
+            .replacen(
+                "(effects (font (size 0.8 0.8) (thickness 0.11)))",
+                "(effects (font (face \"Arial\") (size 0.8 0.8) (thickness 0.11)) (justify left bottom)) \
+                 (render_cache \"x\" 0 (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))",
+                1,
+            );
+        assert_ne!(source, LIBRARY_FOOTPRINT);
+        let library = parse_library_footprint("Test:Socket", &source)
+            .expect("KiCad's user-text effects must parse");
+        let style = library
+            .graphics
+            .iter()
+            .find_map(|graphic| match graphic {
+                konnect_ipc::IpcGraphicDefinition::Text { text, style, .. }
+                    if text == "${REFERENCE}" =>
+                {
+                    Some(style.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(style.font_face, "Arial");
+        assert_eq!(style.horizontal, kiapi::common::types::HorizontalAlignment::HaLeft);
+        assert_eq!(style.vertical, kiapi::common::types::VerticalAlignment::VaBottom);
+        assert_eq!(style.keep_upright, Some(false));
+
+        let packed = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            &library.library_id,
+            "U3",
+            "IM66",
+            &library.pads,
+            &library.graphics,
+            &Default::default(),
+            0.0,
+            0.0,
+            180.0,
+            "F.Cu",
+        )
+        .unwrap();
+        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let attributes = built
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| item.type_url.ends_with("kiapi.board.types.BoardText"))
+            .map(|item| kiapi::board::types::BoardText::decode(item.value.as_slice()).unwrap())
+            .find(|text| text.text.as_ref().unwrap().text == "${REFERENCE}")
+            .and_then(|text| text.text?.attributes)
+            .unwrap();
+        assert_eq!(attributes.font_name, "Arial");
+        assert_eq!(
+            attributes.horizontal_alignment,
+            kiapi::common::types::HorizontalAlignment::HaLeft as i32
+        );
+        assert_eq!(
+            attributes.vertical_alignment,
+            kiapi::common::types::VerticalAlignment::VaBottom as i32
+        );
+        assert!(!attributes.keep_upright);
+        // Not keep-upright: KiCad stores the raw 30 + 180, never the readable fold (30).
+        assert_eq!(attributes.angle.unwrap().value_degrees, 210.0);
+    }
+
     #[test]
     fn parser_rejects_lossy_user_text_variants() {
         for (from, to, expected) in [
             (
-                "(at 0 1.5 0) (layer \"F.Fab\")",
-                "(at 0 1.5 0) (unlocked yes) (layer \"F.Fab\")",
-                "unlocked",
+                "(effects (font (size 0.8 0.8) (thickness 0.11)))",
+                "(effects (font (size 0.8 0.8) (thickness 0.11)) (justify left mirror))",
+                "justify",
             ),
             (
                 "(effects (font (size 0.8 0.8) (thickness 0.11)))",
                 "(effects (font (size 0.8 0.7) (thickness 0.11)))",
                 "non-square",
-            ),
-            (
-                "(effects (font (size 0.8 0.8) (thickness 0.11)))",
-                "(effects (font (size 0.8 0.8) (thickness 0.11)) (justify left))",
-                "justify",
             ),
             (
                 "(effects (font (size 0.8 0.8) (thickness 0.11)))",
@@ -3839,6 +3938,58 @@ mod tests {
         assert!(changed_domains(&roundtripped, &prepared)
             .unwrap()
             .contains(&ChangedDomain::Pads));
+    }
+
+    /// KiCad reports custom-pad primitives with ids, parent, an empty net and
+    /// `SLS_DEFAULT` stroke; none is a change from the built primitive.
+    #[test]
+    fn custom_pad_primitive_readback_noise_is_not_a_change() {
+        let primitive = |readback: bool| kiapi::board::types::BoardGraphicShape {
+            shape: Some(kiapi::common::types::GraphicShape {
+                attributes: Some(kiapi::common::types::GraphicAttributes {
+                    stroke: Some(kiapi::common::types::StrokeAttributes {
+                        width: Some(builders::distance(0.32)),
+                        style: if readback {
+                            kiapi::common::types::StrokeLineStyle::SlsDefault as i32
+                        } else {
+                            kiapi::common::types::StrokeLineStyle::SlsUnknown as i32
+                        },
+                        color: None,
+                    }),
+                    fill: None,
+                }),
+                geometry: None,
+            }),
+            layer: kiapi::board::types::BoardLayer::BlFCu as i32,
+            net: readback.then(kiapi::board::types::Net::default),
+            id: readback.then(|| kiapi::common::types::Kiid {
+                value: "primitive".to_string(),
+            }),
+            locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+            parent: readback.then(|| kiapi::common::types::Kiid {
+                value: "footprint".to_string(),
+            }),
+            solder_mask: None,
+        };
+        let pad = |readback: bool| kiapi::board::types::Pad {
+            number: "3".to_string(),
+            pad_stack: Some(kiapi::board::types::PadStack {
+                copper_layers: vec![kiapi::board::types::PadStackLayer {
+                    custom_shapes: vec![primitive(readback)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let definition = |readback: bool| kiapi::board::types::Footprint {
+            items: vec![builders::pack_any(&pad(readback), "kiapi.board.types.Pad")],
+            ..Default::default()
+        };
+        assert_eq!(
+            normalized_items(&definition(true), "Pad").unwrap(),
+            normalized_items(&definition(false), "Pad").unwrap()
+        );
     }
 
     /// `TEARDROP_PARAMETERS()` defaults as `PackTeardropSettings` reports them.

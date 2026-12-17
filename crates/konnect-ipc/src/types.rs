@@ -466,7 +466,22 @@ pub enum IpcGraphicDefinition {
         size: f64,
         /// Font stroke width in mm.
         stroke_width_mm: f64,
+        style: IpcTextStyle,
     },
+}
+
+/// Text effects beyond size and stroke. `Default` is the stroke font, centred,
+/// with the legacy readable-angle fold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IpcTextStyle {
+    /// Empty = KiCad stroke font.
+    pub font_face: String,
+    /// `Unknown` is sent as centred.
+    pub horizontal: crate::gen::kiapi::common::types::HorizontalAlignment,
+    pub vertical: crate::gen::kiapi::common::types::VerticalAlignment,
+    /// `Some` sends the raw angle and this flag, as KiCad stores them;
+    /// `None` folds the angle to read upright and sends `false`.
+    pub keep_upright: Option<bool>,
 }
 
 /// One outline node of an `fp_poly` / `gr_poly`: KiCad's `PolyLineNode`.

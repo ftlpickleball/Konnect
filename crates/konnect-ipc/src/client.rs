@@ -5012,21 +5012,39 @@ fn build_graphic_child(
             layer,
             size,
             stroke_width_mm,
+            style,
         } => {
+            use kiapi::common::types::{HorizontalAlignment, VerticalAlignment};
             let (tx, ty) = xf(*position);
-            builders::pack_any(
-                &builders::board_text_with_stroke_width(
-                    layer,
-                    text,
-                    tx,
-                    ty,
-                    *size,
-                    *stroke_width_mm,
-                    readable_text_angle(text_rotation + rotation),
-                    false,
-                ),
-                "kiapi.board.types.BoardText",
-            )
+            let angle = match style.keep_upright {
+                Some(_) => (text_rotation + rotation).rem_euclid(360.0),
+                None => readable_text_angle(text_rotation + rotation),
+            };
+            let mut board_text = builders::board_text_with_stroke_width(
+                layer,
+                text,
+                tx,
+                ty,
+                *size,
+                *stroke_width_mm,
+                angle,
+                false,
+            );
+            if let Some(attributes) = board_text
+                .text
+                .as_mut()
+                .and_then(|text| text.attributes.as_mut())
+            {
+                attributes.font_name = style.font_face.clone();
+                if style.horizontal != HorizontalAlignment::HaUnknown {
+                    attributes.horizontal_alignment = style.horizontal as i32;
+                }
+                if style.vertical != VerticalAlignment::VaUnknown {
+                    attributes.vertical_alignment = style.vertical as i32;
+                }
+                attributes.keep_upright = style.keep_upright.unwrap_or(false);
+            }
+            builders::pack_any(&board_text, "kiapi.board.types.BoardText")
         }
     }
 }
@@ -6395,6 +6413,7 @@ mod footprint_graphics_tests {
                 layer: "F.Fab".to_string(),
                 size: 0.5,
                 stroke_width_mm: 0.075,
+                style: Default::default(),
             },
         ];
         let fp = build(&graphics, 100.0, 50.0, 90.0);
@@ -6460,6 +6479,7 @@ mod footprint_graphics_tests {
             layer: "F.Fab".to_string(),
             size: 0.5,
             stroke_width_mm: 0.075,
+            style: Default::default(),
         }];
         let fp = build(&graphics, 0.0, 0.0, 180.0);
         let texts = texts(&fp);
@@ -6613,6 +6633,7 @@ mod footprint_graphics_tests {
                 layer: "Dwgs.User".to_string(),
                 size: 1.0,
                 stroke_width_mm: 0.15,
+                style: Default::default(),
             },
         ];
         let any = KiCadIpcClient::build_footprint_item(

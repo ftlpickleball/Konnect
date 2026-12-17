@@ -793,6 +793,7 @@ fn place_footprint_sends_graphics_children() {
             layer: "F.Fab".to_string(),
             size: 0.26,
             stroke_width_mm: 0.04,
+            style: Default::default(),
         },
     ];
 
