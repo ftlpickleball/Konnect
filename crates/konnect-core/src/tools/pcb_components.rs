@@ -321,18 +321,20 @@ fn pad_fab_property(
         anyhow::bail!("pad 'property' must name exactly one fabrication property");
     }
     // Tokens from KiCad 10 `PCB_IO_KICAD_SEXPR_PARSER::parsePAD`.
-    Ok(Some(match property.get(1).and_then(konnect_sexp::SexpNode::as_str) {
-        Some("pad_prop_bga") => Fab::PfpBga,
-        Some("pad_prop_fiducial_glob") => Fab::PfpFiducialGlobal,
-        Some("pad_prop_fiducial_loc") => Fab::PfpFiducialLocal,
-        Some("pad_prop_testpoint") => Fab::PfpTestpoint,
-        Some("pad_prop_heatsink") => Fab::PfpHeatsink,
-        Some("pad_prop_castellated") => Fab::PfpCastellated,
-        Some("pad_prop_mechanical") => Fab::PfpMechanical,
-        Some("pad_prop_pressfit") => Fab::PfpPressfit,
-        Some("none") => Fab::PfpNone,
-        other => anyhow::bail!("pad property {other:?} is not recognised"),
-    }))
+    Ok(Some(
+        match property.get(1).and_then(konnect_sexp::SexpNode::as_str) {
+            Some("pad_prop_bga") => Fab::PfpBga,
+            Some("pad_prop_fiducial_glob") => Fab::PfpFiducialGlobal,
+            Some("pad_prop_fiducial_loc") => Fab::PfpFiducialLocal,
+            Some("pad_prop_testpoint") => Fab::PfpTestpoint,
+            Some("pad_prop_heatsink") => Fab::PfpHeatsink,
+            Some("pad_prop_castellated") => Fab::PfpCastellated,
+            Some("pad_prop_mechanical") => Fab::PfpMechanical,
+            Some("pad_prop_pressfit") => Fab::PfpPressfit,
+            Some("none") => Fab::PfpNone,
+            other => anyhow::bail!("pad property {other:?} is not recognised"),
+        },
+    ))
 }
 
 fn chamfered_corners(
