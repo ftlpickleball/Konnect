@@ -1330,7 +1330,10 @@ fn validate_user_text_effects(effects: &konnect_sexp::SexpNode) -> Result<()> {
             "justify" => {
                 for value in clause.children().unwrap_or_default().iter().skip(1) {
                     if !matches!(value.as_str(), Some("left" | "right" | "top" | "bottom")) {
-                        bail!("fp_text user justify {:?} is not supported losslessly", value.as_str());
+                        bail!(
+                            "fp_text user justify {:?} is not supported losslessly",
+                            value.as_str()
+                        );
                     }
                 }
             }
@@ -2136,7 +2139,7 @@ fn normalized_items(
                 let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice())?;
                 pad.id = None;
                 pad.net = None;
-                pad.pad_to_die_length = None;
+                pad.pad_to_die_length = pad.pad_to_die_length.filter(|length| length.value_nm != 0);
                 pad.symbol_pin = None;
                 pad.pad_to_die_delay = None;
                 // KiCad packs teardrop params on every pad; disabled ones equal an absent field.
@@ -2168,14 +2171,29 @@ fn normalized_items(
                         stack.drill = None;
                     }
                     // KiCad reports an inherited connection and the shape's
-                    // default spoke angle for every pad without overrides.
+                    // default spoke angle (`DefaultThermalSpokeAngleForShape`) for every pad without overrides.
+                    let default_angle = match stack.copper_layers.first().map(|layer| layer.shape())
+                    {
+                        Some(
+                            kiapi::board::types::PadStackShape::PssOval
+                            | kiapi::board::types::PadStackShape::PssRectangle
+                            | kiapi::board::types::PadStackShape::PssRoundrect
+                            | kiapi::board::types::PadStackShape::PssChamferedrect,
+                        ) => 90.0,
+                        _ => 45.0,
+                    };
                     if stack.zone_settings.as_ref().is_some_and(|settings| {
                         settings.zone_connection
                             == kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32
-                            && settings
-                                .thermal_spokes
-                                .as_ref()
-                                .is_none_or(|spokes| spokes.gap.is_none() && spokes.width.is_none())
+                            && settings.thermal_spokes.as_ref().is_none_or(|spokes| {
+                                spokes.gap.is_none()
+                                    && spokes.width.is_none()
+                                    && spokes.angle.as_ref().is_none_or(|angle| {
+                                        (normalized_degrees(angle.value_degrees) - default_angle)
+                                            .abs()
+                                            < 1e-9
+                                    })
+                            })
                     }) {
                         stack.zone_settings = None;
                     }
@@ -2497,7 +2515,8 @@ mod tests {
             "F.Cu",
         )
         .unwrap();
-        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let built =
+            kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
         let pads = decoded_pads(&built);
         assert_eq!(pads.len(), 1);
         assert_eq!(pads[0].fab_property, fiducial as i32);
@@ -2618,22 +2637,36 @@ mod tests {
             "F.Cu",
         )
         .unwrap();
-        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let built =
+            kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
         let arc_nodes = built
             .definition
             .unwrap()
             .items
             .iter()
-            .filter(|item| item.type_url.ends_with("kiapi.board.types.BoardGraphicShape"))
-            .map(|item| kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).unwrap())
+            .filter(|item| {
+                item.type_url
+                    .ends_with("kiapi.board.types.BoardGraphicShape")
+            })
+            .map(|item| {
+                kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).unwrap()
+            })
             .filter_map(|shape| match shape.shape?.geometry? {
                 kiapi::common::types::graphic_shape::Geometry::Polygon(set) => Some(set),
                 _ => None,
             })
             .flat_map(|set| set.polygons)
-            .flat_map(|polygon| polygon.outline.map(|outline| outline.nodes).unwrap_or_default())
+            .flat_map(|polygon| {
+                polygon
+                    .outline
+                    .map(|outline| outline.nodes)
+                    .unwrap_or_default()
+            })
             .filter(|node| {
-                matches!(node.geometry, Some(kiapi::common::types::poly_line_node::Geometry::Arc(_)))
+                matches!(
+                    node.geometry,
+                    Some(kiapi::common::types::poly_line_node::Geometry::Arc(_))
+                )
             })
             .count();
         assert!(arc_nodes > 0, "arc nodes must reach the IPC polygon");
@@ -3104,16 +3137,22 @@ mod tests {
     #[test]
     fn library_update_keeps_pad_pin_type() {
         let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
-        let pin = kiapi::board::types::SymbolPinInfo {
-            name: "IN".to_string(),
+        let pin = |number: &str| kiapi::board::types::SymbolPinInfo {
+            name: format!("IN{number}"),
             r#type: kiapi::common::types::ElectricalPinType::EptPassive as i32,
             no_connect: false,
         };
+        let mut numbers = BTreeSet::new();
         for item in &mut current.definition.as_mut().unwrap().items {
+            if !item.type_url.ends_with("kiapi.board.types.Pad") {
+                continue;
+            }
             let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap();
-            pad.symbol_pin = Some(pin.clone());
+            pad.symbol_pin = Some(pin(&pad.number));
+            numbers.insert(pad.number.clone());
             *item = builders::pack_any(&pad, "kiapi.board.types.Pad");
         }
+        assert!(numbers.len() > 1, "need distinct pad numbers: {numbers:?}");
         let library = parse_library_footprint("Test:Socket", LIBRARY_FOOTPRINT).unwrap();
         let prepared = build_updated_instance(
             &current,
@@ -3124,11 +3163,10 @@ mod tests {
         .unwrap();
         let updated =
             kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap();
-        let pad_one = decoded_pads(&updated)
-            .into_iter()
-            .find(|pad| pad.number == "1")
-            .unwrap();
-        assert_eq!(pad_one.symbol_pin, Some(pin));
+        for pad in decoded_pads(&updated) {
+            let expected = numbers.contains(&pad.number).then(|| pin(&pad.number));
+            assert_eq!(pad.symbol_pin, expected, "pad {}", pad.number);
+        }
     }
 
     /// KiCad 10 never reports a definition's mandatory fields and ignores
@@ -3717,8 +3755,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(style.font_face, "Arial");
-        assert_eq!(style.horizontal, kiapi::common::types::HorizontalAlignment::HaLeft);
-        assert_eq!(style.vertical, kiapi::common::types::VerticalAlignment::VaBottom);
+        assert_eq!(
+            style.horizontal,
+            kiapi::common::types::HorizontalAlignment::HaLeft
+        );
+        assert_eq!(
+            style.vertical,
+            kiapi::common::types::VerticalAlignment::VaBottom
+        );
         assert_eq!(style.keep_upright, Some(false));
 
         let packed = konnect_ipc::KiCadIpcClient::build_footprint_item(
@@ -3734,7 +3778,8 @@ mod tests {
             "F.Cu",
         )
         .unwrap();
-        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let built =
+            kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
         let attributes = built
             .definition
             .unwrap()
@@ -3796,6 +3841,62 @@ mod tests {
             let unsupported = LIBRARY_FOOTPRINT.replacen(from, to, 1);
             let error = parse_library_footprint("Test:Socket", &unsupported).unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    /// KiCad's parity check compares pad-to-die length and spoke angle
+    /// (`drc_test_provider_library_parity.cpp:304,324`); a board-only value is a pad change.
+    #[test]
+    fn a_board_die_length_or_spoke_angle_is_a_pad_change() {
+        let library = parse_library_footprint("Test:Socket", KICAD_LIBRARY_FOOTPRINT).unwrap();
+        let net_codes = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
+        let routed = BTreeSet::from(["ROW1".to_string(), "COL1".to_string()]);
+        let current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+        let first = build_updated_instance(&current, &library, &net_codes, &routed).unwrap();
+        let applied =
+            kiapi::board::types::FootprintInstance::decode(first.item.value.as_slice()).unwrap();
+
+        let die_length = |pad: &mut kiapi::board::types::Pad| {
+            pad.pad_to_die_length = Some(kiapi::common::types::Distance {
+                value_nm: 1_000_000,
+            });
+        };
+        let spoke_angle = |pad: &mut kiapi::board::types::Pad| {
+            pad.pad_stack.as_mut().unwrap().zone_settings =
+                Some(kiapi::board::types::ZoneConnectionSettings {
+                    zone_connection: kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32,
+                    thermal_spokes: Some(kiapi::board::types::ThermalSpokeSettings {
+                        angle: Some(kiapi::common::types::Angle {
+                            value_degrees: 30.0,
+                        }),
+                        ..Default::default()
+                    }),
+                });
+        };
+        type PadEdit = fn(&mut kiapi::board::types::Pad);
+        let edits: [(&str, PadEdit); 2] =
+            [("die length", die_length), ("spoke angle", spoke_angle)];
+        for (name, edit) in edits {
+            let mut board = applied.clone();
+            let item = board
+                .definition
+                .as_mut()
+                .unwrap()
+                .items
+                .iter_mut()
+                .find(|item| item.type_url.ends_with("kiapi.board.types.Pad"))
+                .unwrap();
+            let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap();
+            edit(&mut pad);
+            *item = builders::pack_any(&pad, "kiapi.board.types.Pad");
+
+            let second = build_updated_instance(&board, &library, &net_codes, &routed).unwrap();
+
+            assert!(
+                second.changed_domains.contains(&ChangedDomain::Pads),
+                "{name}: {:?}",
+                second.changed_domains
+            );
         }
     }
 
@@ -3886,11 +3987,16 @@ mod tests {
                         ..Default::default()
                     });
                 }
+                // `DefaultThermalSpokeAngleForShape`: 45° for a circle, 90° for these rects.
+                let spoke_angle = match stack.copper_layers[0].shape() {
+                    kiapi::board::types::PadStackShape::PssCircle => 45.0,
+                    _ => 90.0,
+                };
                 stack.zone_settings = Some(kiapi::board::types::ZoneConnectionSettings {
                     zone_connection: kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32,
                     thermal_spokes: Some(kiapi::board::types::ThermalSpokeSettings {
                         angle: Some(kiapi::common::types::Angle {
-                            value_degrees: 90.0,
+                            value_degrees: spoke_angle,
                         }),
                         ..Default::default()
                     }),
