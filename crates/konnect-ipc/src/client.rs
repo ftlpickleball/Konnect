@@ -4090,14 +4090,20 @@ impl KiCadIpcClient {
                 layers.sort_unstable();
                 layers.dedup();
 
-                let shape = match pad.shape.as_str() {
+                let shape_of = |name: &str| match name {
                     "circle" => kiapi::board::types::PadStackShape::PssCircle,
                     "rect" => kiapi::board::types::PadStackShape::PssRectangle,
                     "oval" => kiapi::board::types::PadStackShape::PssOval,
                     "trapezoid" => kiapi::board::types::PadStackShape::PssTrapezoid,
                     "roundrect" => kiapi::board::types::PadStackShape::PssRoundrect,
                     "chamfered_rect" => kiapi::board::types::PadStackShape::PssChamferedrect,
+                    "custom" => kiapi::board::types::PadStackShape::PssCustom,
                     _ => kiapi::board::types::PadStackShape::PssRectangle,
+                };
+                let shape = shape_of(&pad.shape);
+                let anchor = match pad.anchor_shape.as_deref() {
+                    Some(anchor) => shape_of(anchor),
+                    None => shape,
                 };
                 // Always F_Cu: it is KiCad's ALL_LAYERS sentinel for a
                 // PST_NORMAL stack, not a statement about which side the pad
@@ -4109,7 +4115,19 @@ impl KiCadIpcClient {
                     shape: shape as i32,
                     size: Some(crate::builders::vec2(pad.size_x, pad.size_y)),
                     corner_rounding_ratio: pad.roundrect_ratio,
-                    custom_anchor_shape: shape as i32,
+                    chamfer_ratio: pad.chamfer_ratio,
+                    chamfered_corners: (pad.chamfer != Default::default()).then_some(
+                        kiapi::board::types::ChamferedRectCorners {
+                            top_left: pad.chamfer.top_left,
+                            top_right: pad.chamfer.top_right,
+                            bottom_left: pad.chamfer.bottom_left,
+                            bottom_right: pad.chamfer.bottom_right,
+                        },
+                    ),
+                    // Primitives stay pad-local: KiCad stores them relative to
+                    // the pad, unlike every other footprint child.
+                    custom_shapes: pad.primitives.iter().map(pad_primitive).collect(),
+                    custom_anchor_shape: anchor as i32,
                     offset: Some(crate::builders::vec2(0.0, 0.0)),
                     ..Default::default()
                 };
@@ -4129,6 +4147,28 @@ impl KiCadIpcClient {
                         },
                         ..Default::default()
                     });
+                let overrides = &pad.overrides;
+                let outer = (overrides.solder_mask_margin.is_some()
+                    || overrides.solder_paste_margin.is_some()
+                    || overrides.solder_paste_margin_ratio.is_some())
+                .then(|| kiapi::board::types::PadStackOuterLayer {
+                    solder_mask_settings: overrides.solder_mask_margin.map(|margin| {
+                        kiapi::board::types::SolderMaskOverrides {
+                            solder_mask_margin: Some(crate::builders::distance(margin)),
+                        }
+                    }),
+                    solder_paste_settings: (overrides.solder_paste_margin.is_some()
+                        || overrides.solder_paste_margin_ratio.is_some())
+                    .then(|| kiapi::board::types::SolderPasteOverrides {
+                        solder_paste_margin: overrides
+                            .solder_paste_margin
+                            .map(crate::builders::distance),
+                        solder_paste_margin_ratio: overrides
+                            .solder_paste_margin_ratio
+                            .map(|value| kiapi::common::types::Ratio { value }),
+                    }),
+                    ..Default::default()
+                });
                 let stack = kiapi::board::types::PadStack {
                     r#type: kiapi::board::types::PadStackType::PstNormal as i32,
                     layers,
@@ -4139,6 +4179,10 @@ impl KiCadIpcClient {
                     angle: Some(kiapi::common::types::Angle {
                         value_degrees: rotation + pad.rotation,
                     }),
+                    // KiCad keeps one mask/paste setting for both faces.
+                    front_outer_layers: outer,
+                    back_outer_layers: outer,
+                    zone_settings: pad_zone_settings(overrides, shape),
                     ..Default::default()
                 };
                 let pad_type = match pad.pad_type.as_str() {
@@ -4153,6 +4197,8 @@ impl KiCadIpcClient {
                     pad_stack: Some(stack),
                     position: Some(crate::builders::vec2(board_x, board_y)),
                     locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+                    copper_clearance_override: overrides.clearance.map(crate::builders::distance),
+                    pad_to_die_length: overrides.die_length.map(crate::builders::distance),
                     ..Default::default()
                 };
                 crate::builders::pack_any(&item, "kiapi.board.types.Pad")
@@ -4679,6 +4725,174 @@ fn readable_text_angle(deg: f64) -> f64 {
 
 /// Transform one footprint-local graphic into an absolute-board-space child
 /// item for a `FootprintInstance` (see [`KiCadIpcClient::build_footprint_item`]).
+/// One `custom` pad primitive, pad-local. Its layer is not read by KiCad.
+fn pad_primitive(graphic: &IpcGraphicDefinition) -> kiapi::board::types::BoardGraphicShape {
+    use crate::builders;
+    let layer = "F.Cu";
+    match graphic {
+        IpcGraphicDefinition::Line {
+            start, end, width, ..
+        } => builders::board_segment(layer, *width, start.0, start.1, end.0, end.1),
+        IpcGraphicDefinition::Rect {
+            start,
+            end,
+            width,
+            filled,
+            ..
+        } => builders::board_rectangle(layer, *width, start.0, start.1, end.0, end.1, *filled),
+        IpcGraphicDefinition::Circle {
+            center,
+            end,
+            width,
+            filled,
+            ..
+        } => {
+            let radius = ((end.0 - center.0).powi(2) + (end.1 - center.1).powi(2)).sqrt();
+            builders::board_circle(layer, *width, center.0, center.1, radius, *filled)
+        }
+        IpcGraphicDefinition::Arc {
+            start,
+            mid,
+            end,
+            width,
+            ..
+        } => builders::board_arc(layer, *width, start.0, start.1, mid.0, mid.1, end.0, end.1),
+        IpcGraphicDefinition::Poly {
+            points,
+            width,
+            filled,
+            ..
+        } => builders::board_polygon(layer, *width, *filled, std::slice::from_ref(points)),
+        IpcGraphicDefinition::Text { .. } => {
+            unreachable!("the pad parser accepts no text primitive")
+        }
+    }
+}
+
+/// Zone connection and thermal spokes of a pad; `None` inherits them all.
+/// Spokes need an angle: KiCad reads 0 when it is missing, so the shape default
+/// (`PADSTACK::DefaultThermalSpokeAngleForShape`) is sent instead.
+fn pad_zone_settings(
+    overrides: &crate::IpcPadOverrides,
+    shape: kiapi::board::types::PadStackShape,
+) -> Option<kiapi::board::types::ZoneConnectionSettings> {
+    use kiapi::board::types::{PadStackShape, ZoneConnectionStyle};
+
+    let spokes = overrides.thermal_gap.is_some()
+        || overrides.thermal_bridge_width.is_some()
+        || overrides.thermal_bridge_angle.is_some();
+    if overrides.zone_connect.is_none() && !spokes {
+        return None;
+    }
+    let connection = match overrides.zone_connect {
+        Some(0) => ZoneConnectionStyle::ZcsNone,
+        Some(1) => ZoneConnectionStyle::ZcsThermal,
+        Some(2) => ZoneConnectionStyle::ZcsFull,
+        Some(3) => ZoneConnectionStyle::ZcsPthThermal,
+        _ => ZoneConnectionStyle::ZcsInherited,
+    };
+    let default_angle = match shape {
+        PadStackShape::PssOval
+        | PadStackShape::PssRectangle
+        | PadStackShape::PssRoundrect
+        | PadStackShape::PssChamferedrect => 90.0,
+        _ => 45.0,
+    };
+    Some(kiapi::board::types::ZoneConnectionSettings {
+        zone_connection: connection as i32,
+        thermal_spokes: spokes.then(|| kiapi::board::types::ThermalSpokeSettings {
+            width: overrides
+                .thermal_bridge_width
+                .map(crate::builders::distance),
+            angle: Some(kiapi::common::types::Angle {
+                value_degrees: overrides.thermal_bridge_angle.unwrap_or(default_angle),
+            }),
+            gap: overrides.thermal_gap.map(crate::builders::distance),
+        }),
+    })
+}
+
+/// One footprint rule area, emitted in absolute board coordinates like every
+/// other footprint child. A back-side caller passes it already mirrored.
+pub fn build_rule_area_item(
+    area: &crate::IpcRuleAreaDefinition,
+    x: f64,
+    y: f64,
+    rotation: f64,
+) -> Result<prost_types::Any> {
+    use kiapi::board::types::ZoneBorderStyle;
+
+    let mut layers = Vec::new();
+    for name in &area.layers {
+        match name.as_str() {
+            "*.Cu" => layers.extend(3..=34),
+            "F&B.Cu" => layers.extend([
+                kiapi::board::types::BoardLayer::BlFCu as i32,
+                kiapi::board::types::BoardLayer::BlBCu as i32,
+            ]),
+            name => layers.push(crate::builders::try_layer_from_name(name)? as i32),
+        }
+    }
+    let outline = kiapi::common::types::PolySet {
+        polygons: area
+            .outlines
+            .iter()
+            .map(|points| kiapi::common::types::PolygonWithHoles {
+                outline: Some(kiapi::common::types::PolyLine {
+                    nodes: points
+                        .iter()
+                        .map(|&(px, py)| {
+                            let (bx, by) =
+                                konnect_sexp::geometry::transform_pad(px, py, x, y, rotation);
+                            kiapi::common::types::PolyLineNode {
+                                geometry: Some(
+                                    kiapi::common::types::poly_line_node::Geometry::Point(
+                                        crate::builders::vec2(bx, by),
+                                    ),
+                                ),
+                            }
+                        })
+                        .collect(),
+                    closed: true,
+                }),
+                holes: Vec::new(),
+            })
+            .collect(),
+    };
+    let style = match area.border.0.as_str() {
+        "none" => ZoneBorderStyle::ZbsInvisible,
+        "full" => ZoneBorderStyle::ZbsDiagonalFull,
+        _ => ZoneBorderStyle::ZbsDiagonalEdge,
+    };
+    let zone = kiapi::board::types::Zone {
+        r#type: kiapi::board::types::ZoneType::ZtRuleArea as i32,
+        layers,
+        outline: Some(outline),
+        name: area.name.clone(),
+        settings: Some(kiapi::board::types::zone::Settings::RuleAreaSettings(
+            kiapi::board::types::RuleAreaSettings {
+                keepout_copper: area.keepout_copper,
+                keepout_vias: area.keepout_vias,
+                keepout_tracks: area.keepout_tracks,
+                keepout_pads: area.keepout_pads,
+                keepout_footprints: area.keepout_footprints,
+                placement_enabled: area.placement_enabled,
+                placement_source_type: kiapi::board::types::PlacementRuleSourceType::PrstSheetName
+                    as i32,
+                placement_source: area.placement_sheet.clone(),
+            },
+        )),
+        priority: area.priority,
+        border: Some(kiapi::board::types::ZoneBorderSettings {
+            style: style as i32,
+            pitch: Some(crate::builders::distance(area.border.1)),
+        }),
+        locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+        ..Default::default()
+    };
+    Ok(crate::builders::pack_any(&zone, "kiapi.board.types.Zone"))
+}
+
 fn build_graphic_child(
     graphic: &IpcGraphicDefinition,
     x: f64,
@@ -6338,6 +6552,7 @@ mod footprint_graphics_tests {
             drill_oval: false,
             roundrect_ratio: 0.0,
             rotation: 0.0,
+            ..Default::default()
         };
 
         for layer in ["F.Cu", "B.Cu"] {
@@ -6484,6 +6699,7 @@ mod footprint_graphics_tests {
             drill_oval: false,
             roundrect_ratio: 0.0,
             rotation: 0.0,
+            ..Default::default()
         }];
         let error = format!("{:#}", build(&pad, &[], "F.Cu").expect_err("pad layer"));
         assert!(error.contains("Nope.Cu"), "{error}");

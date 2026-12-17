@@ -341,6 +341,8 @@ struct PreparedFootprint {
     /// footprint definition.
     description_and_keywords: konnect_ipc::gen::kiapi::board::types::FootprintAttributes,
     models: Vec<konnect_ipc::gen::kiapi::board::types::Footprint3DModel>,
+    rule_areas: Vec<konnect_ipc::IpcRuleAreaDefinition>,
+    overrides: konnect_ipc::gen::kiapi::board::types::FootprintDesignRuleOverrides,
     width: f64,
     height: f64,
 }
@@ -1735,11 +1737,11 @@ fn new_symbol_field(
         text: Some(kiapi::board::types::BoardText {
             id: None,
             text: Some(kiapi::common::types::Text {
-                position: footprint.position.clone(),
+                position: footprint.position,
                 attributes: Some(kiapi::common::types::TextAttributes {
                     size: Some(konnect_ipc::builders::vec2(1.0, 1.0)),
                     stroke_width: Some(kiapi::common::types::Distance { value_nm: 150_000 }),
-                    angle: footprint.orientation.clone(),
+                    angle: footprint.orientation,
                     mirrored: is_back,
                     ..Default::default()
                 }),
@@ -2345,6 +2347,8 @@ fn prepare_footprint_source(
     let attributes = super::library_footprint::attributes(&root).map_err(unsupported)?;
     let description_and_keywords = super::library_footprint::description_and_keywords(&root);
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
+    let rule_areas = super::library_footprint::rule_areas(&root).map_err(unsupported)?;
+    let overrides = super::library_footprint::overrides(&root).map_err(unsupported)?;
     let (width, height) = footprint_dimensions(&pads, &graphics);
     Ok(PreparedFootprint {
         pads,
@@ -2353,6 +2357,8 @@ fn prepare_footprint_source(
         attributes,
         description_and_keywords,
         models,
+        rule_areas,
+        overrides,
         width,
         height,
     })
@@ -2371,6 +2377,14 @@ fn apply_library_data(
     part: &PreparedFootprint,
 ) -> Result<()> {
     footprint.attributes = Some(part.attributes.clone());
+    footprint.overrides = Some(part.overrides);
+    let is_back =
+        footprint.layer == konnect_ipc::gen::kiapi::board::types::BoardLayer::BlBCu as i32;
+    let position = footprint.position.unwrap_or_default();
+    let rotation = footprint
+        .orientation
+        .as_ref()
+        .map_or(0.0, |angle| angle.value_degrees);
     let definition = footprint
         .definition
         .as_mut()
@@ -2381,6 +2395,21 @@ fn apply_library_data(
             konnect_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
         }),
     );
+    for area in &part.rule_areas {
+        let area = if is_back {
+            super::pcb_footprint_update::mirror_rule_area(area)?
+        } else {
+            area.clone()
+        };
+        definition
+            .items
+            .push(konnect_ipc::client::build_rule_area_item(
+                &area,
+                konnect_ipc::builders::nm_to_mm(position.x_nm),
+                konnect_ipc::builders::nm_to_mm(position.y_nm),
+                rotation,
+            )?);
+    }
     Ok(())
 }
 
@@ -2645,11 +2674,7 @@ fn build_added_footprint(
             },
         )
     } else {
-        (
-            part.pads.clone(),
-            part.graphics.clone(),
-            part.fields.clone(),
-        )
+        (part.pads.clone(), part.graphics.clone(), part.fields)
     };
     let item = konnect_ipc::KiCadIpcClient::build_footprint_item(
         footprint_id,
@@ -3790,6 +3815,7 @@ mod tests {
                 drill_oval: false,
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
+                ..Default::default()
             }],
             &[
                 konnect_ipc::IpcGraphicDefinition::Line {
@@ -4071,6 +4097,7 @@ mod tests {
                 drill_oval: false,
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
+                ..Default::default()
             }],
             &[],
             &konnect_ipc::IpcFieldPlacement::default(),
@@ -5182,11 +5209,20 @@ mod tests {
     const GENERIC_VQFN: &str = "Package_DFN_QFN:VQFN-20-1EP_3x3mm_P0.45mm_EP1.55x1.55mm";
     const STOCK_0603: &str = "Capacitor_SMD:C_0603_1608Metric";
 
-    /// A project whose own `fp-lib-table` resolves three stock KiCad 10.0.5
-    /// footprints: the two with custom-shape pads that #657 met on a real
-    /// board (provenance in `tests/fixtures/custom_pads_kicad10.README.md`)
-    /// and a plain 0603. A project table shadows the global one, so these
-    /// files are the ones read whether or not KiCad is installed.
+    const TEXAS_VQFN_SOURCE: &str =
+        include_str!("../../tests/fixtures/custom_pads_texas_rje0020a_kicad10.kicad_mod");
+
+    /// A stock custom-pad footprint edited to a zone clearance the IPC pad
+    /// message cannot carry, so it stays unusable.
+    fn convex_hull(source: &str) -> String {
+        source.replace("(clearance outline)", "(clearance convexhull)")
+    }
+
+    /// A project whose own `fp-lib-table` resolves three KiCad 10.0.5
+    /// footprints: the two custom-pad ones #657 met on a real board, edited by
+    /// [`convex_hull`] so they cannot be placed (provenance in
+    /// `tests/fixtures/custom_pads_kicad10.README.md`), and a plain 0603. A
+    /// project table shadows the global one, so these files are the ones read.
     fn project_with_stock_footprints() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let board = temp.path().join("carrier.kicad_pcb");
@@ -5195,18 +5231,18 @@ mod tests {
             include_bytes!("../../tests/fixtures/specctra_two_resistors.kicad_pcb"),
         )
         .unwrap();
-        let stock: [(&str, &[u8]); 3] = [
-            (
-                TEXAS_VQFN,
-                include_bytes!("../../tests/fixtures/custom_pads_texas_rje0020a_kicad10.kicad_mod"),
-            ),
+        let stock: [(&str, String); 3] = [
+            (TEXAS_VQFN, convex_hull(TEXAS_VQFN_SOURCE)),
             (
                 GENERIC_VQFN,
-                include_bytes!("../../tests/fixtures/custom_pads_vqfn20_kicad10.kicad_mod"),
+                convex_hull(include_str!(
+                    "../../tests/fixtures/custom_pads_vqfn20_kicad10.kicad_mod"
+                )),
             ),
             (
                 STOCK_0603,
-                include_bytes!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"),
+                include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod")
+                    .to_string(),
             ),
         ];
         for (footprint_id, source) in stock {
@@ -5294,7 +5330,7 @@ mod tests {
         assert!(
             texas.message.contains(TEXAS_VQFN)
                 && texas.message.contains("U1, U2")
-                && texas.message.contains("custom-shape pads"),
+                && texas.message.contains("convexhull"),
             "{}",
             texas.message
         );
@@ -5339,6 +5375,79 @@ mod tests {
                 ("U1", "unsupported_library_footprint"),
             ])
         );
+    }
+
+    /// F8 places a stock custom-pad footprint whole, rule area and pad mask
+    /// override included, on either side: GUI F8 does, and DRC compares
+    /// primitives and rule areas against the library.
+    #[test]
+    fn a_custom_pad_footprint_with_a_rule_area_is_placed_whole() {
+        use kiapi::board::types::{BoardLayer, PadStackShape};
+        use konnect_ipc::gen::kiapi;
+
+        let source = TEXAS_VQFN_SOURCE.replacen(
+            "\t(embedded_fonts",
+            "\t(solder_mask_margin 0.03)\n\t(zone (layer \"F.Cu\") (hatch edge 0.5)\n\
+             \t\t(keepout (tracks not_allowed) (vias not_allowed) (pads allowed)\n\
+             \t\t\t(copperpour not_allowed) (footprints allowed))\n\
+             \t\t(polygon (pts (xy 1 -1) (xy -1 -1) (xy -1 1))))\n\t(embedded_fonts",
+            1,
+        );
+        assert_ne!(source, TEXAS_VQFN_SOURCE, "the fixture gained a rule area");
+        let part = prepare_footprint_source(&source).expect("custom pads are placeable");
+
+        for (layer, board_layer) in [("F.Cu", BoardLayer::BlFCu), ("B.Cu", BoardLayer::BlBCu)] {
+            let change = PlannedChange::Replace {
+                old_kiid: "old".into(),
+                reference: "U1".into(),
+                value: "part".into(),
+                footprint_id: TEXAS_VQFN.into(),
+                old_footprint_id: STOCK_0603.into(),
+                symbol_path: "/u1".into(),
+                dnp: false,
+                pad_nets: BTreeMap::new(),
+                fields: BTreeMap::new(),
+                preserve: PreservedBoardState {
+                    position: Point { x: 5.0, y: 5.0 },
+                    rotation: 0.0,
+                    layer: layer.into(),
+                    locked: false,
+                },
+            };
+            let item = build_added_footprint(&change, &part, &BTreeMap::new()).unwrap();
+            let built =
+                kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+
+            let items = &built.definition.as_ref().unwrap().items;
+            let zones = items
+                .iter()
+                .filter(|item| konnect_ipc::builders::any_is(item, "kiapi.board.types.Zone"))
+                .map(|item| kiapi::board::types::Zone::decode(item.value.as_slice()).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(zones.len(), 1, "{layer}");
+            assert_eq!(zones[0].layers, [board_layer as i32]);
+            let custom = items
+                .iter()
+                .filter(|item| konnect_ipc::builders::any_is(item, "kiapi.board.types.Pad"))
+                .map(|item| kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap())
+                .filter(|pad| {
+                    pad.pad_stack.as_ref().unwrap().copper_layers[0].shape
+                        == PadStackShape::PssCustom as i32
+                })
+                .count();
+            assert_eq!(custom, 8, "{layer}");
+            assert_eq!(
+                built
+                    .overrides
+                    .as_ref()
+                    .unwrap()
+                    .solder_mask
+                    .as_ref()
+                    .unwrap()
+                    .solder_mask_margin,
+                Some(konnect_ipc::builders::distance(0.03))
+            );
+        }
     }
 
     /// A message names at most eight parts; `references` names them all.
@@ -6010,8 +6119,8 @@ mod tests {
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{TEXAS_VQFN} cannot be placed (needed by U1, U2): custom-shape pads \
-                         are not supported by KiCad 10's typed placement path"
+                        "{TEXAS_VQFN} cannot be placed (needed by U1, U2): custom pad \
+                         clearance 'convexhull' cannot be sent over IPC"
                     ),
                     "reference": null,
                     "references": ["U1", "U2"],
@@ -6020,8 +6129,8 @@ mod tests {
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{GENERIC_VQFN} cannot be placed (needed by U3): custom-shape pads \
-                         are not supported by KiCad 10's typed placement path"
+                        "{GENERIC_VQFN} cannot be placed (needed by U3): custom pad \
+                         clearance 'convexhull' cannot be sent over IPC"
                     ),
                     "reference": "U3",
                     "references": ["U3"],

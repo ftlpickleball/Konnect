@@ -3,6 +3,29 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: board sync matches KiCad's F8 and Update from Library (patch release)
+
+`update_pcb_from_schematic`:
+- Copies every symbol field (Datasheet, Description, user fields such as `LCSC`) to its
+  footprint, as `BOARD_NETLIST_UPDATER::updateFootprintParameters` does. A field-only
+  difference is now an `update`; its `fields` lists only the changed fields.
+- Replaces a footprint on B.Cu with the library copy flipped to the back at the old pose.
+  `footprint_replace_back_side` is no longer emitted.
+
+`update_footprints_from_library` follows KiCad's update-mode defaults:
+- Placed field text wins. Datasheet, Description and library-named user fields keep the
+  board's value; library-only fields are added. A library Datasheet edit is no longer
+  `metadata`.
+- Footprint-level overrides (mask, paste, clearance, zone connection) reset to the
+  library's, as `resetClearanceOverrides` does. A change reports under `attributes`.
+- Custom pads, chamfered pads, per-pad mask, paste, clearance, thermal and die-length
+  overrides, and footprint rule areas are rebuilt instead of refused. New change domain:
+  `rule_areas`.
+
+Both tools now place custom-pad footprints and rule areas. Still refused: custom-pad
+`convexhull` clearance, pad fabrication properties, and footprint copper zones; the IPC
+message has no field for them.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

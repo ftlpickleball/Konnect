@@ -45,6 +45,177 @@ pub(crate) fn attributes(root: &SexpNode) -> Result<kiapi::board::types::Footpri
     Ok(attributes)
 }
 
+/// Footprint-level rule overrides. Update from Library resets a placed
+/// footprint's overrides to these (`resetClearanceOverrides` defaults on).
+pub(crate) fn overrides(
+    root: &SexpNode,
+) -> Result<kiapi::board::types::FootprintDesignRuleOverrides> {
+    use kiapi::board::types::ZoneConnectionStyle;
+
+    let number = |tags: &[&str]| -> Result<Option<f64>> {
+        for tag in tags {
+            if let Some(node) = root.find(tag) {
+                return node
+                    .get_f64(1)
+                    .filter(|value| value.is_finite())
+                    .map(Some)
+                    .with_context(|| format!("footprint '{tag}' is not a number"));
+            }
+        }
+        Ok(None)
+    };
+    let mask = number(&["solder_mask_margin"])?;
+    let paste = number(&["solder_paste_margin"])?;
+    let ratio = number(&["solder_paste_margin_ratio", "solder_paste_ratio"])?;
+    let zone_connection = match number(&["zone_connect"])? {
+        None => ZoneConnectionStyle::ZcsInherited,
+        Some(value) => match (value.fract() == 0.0).then_some(value as i64) {
+            Some(0) => ZoneConnectionStyle::ZcsNone,
+            Some(1) => ZoneConnectionStyle::ZcsThermal,
+            Some(2) => ZoneConnectionStyle::ZcsFull,
+            Some(3) => ZoneConnectionStyle::ZcsPthThermal,
+            _ => bail!("footprint 'zone_connect {value}' is not recognised"),
+        },
+    };
+    Ok(kiapi::board::types::FootprintDesignRuleOverrides {
+        solder_mask: mask.map(|margin| kiapi::board::types::SolderMaskOverrides {
+            solder_mask_margin: Some(konnect_ipc::builders::distance(margin)),
+        }),
+        solder_paste: (paste.is_some() || ratio.is_some()).then(|| {
+            kiapi::board::types::SolderPasteOverrides {
+                solder_paste_margin: paste.map(konnect_ipc::builders::distance),
+                solder_paste_margin_ratio: ratio.map(|value| kiapi::common::types::Ratio { value }),
+            }
+        }),
+        copper_clearance: number(&["clearance"])?.map(konnect_ipc::builders::distance),
+        zone_connection: zone_connection as i32,
+    })
+}
+
+/// Every footprint `(zone …)`. KiCad footprints hold only rule areas, so a zone
+/// without `(keepout …)` is refused. Fill settings are ignored: a rule area
+/// has no fill, and KiCad's IPC message for one carries none.
+pub(crate) fn rule_areas(root: &SexpNode) -> Result<Vec<konnect_ipc::IpcRuleAreaDefinition>> {
+    root.find_all("zone")
+        .into_iter()
+        .map(|zone| {
+            let mut area = konnect_ipc::IpcRuleAreaDefinition {
+                border: ("edge".to_string(), 0.5),
+                ..Default::default()
+            };
+            let mut keepout = false;
+            for clause in zone.children().unwrap_or_default().iter().skip(1) {
+                let tag = clause
+                    .head()
+                    .context("footprint zone contains a non-list")?;
+                let atoms = || {
+                    clause
+                        .children()
+                        .unwrap_or_default()
+                        .iter()
+                        .skip(1)
+                        .filter_map(SexpNode::as_str)
+                };
+                match tag {
+                    "layer" | "layers" => area.layers.extend(atoms().map(str::to_string)),
+                    "name" => area.name = atoms().next().unwrap_or_default().to_string(),
+                    "priority" => {
+                        area.priority = clause
+                            .get_f64(1)
+                            .filter(|value| *value >= 0.0 && value.fract() == 0.0)
+                            .context("footprint zone priority is not a whole number")?
+                            as u32
+                    }
+                    "hatch" => {
+                        area.border = (
+                            atoms().next().unwrap_or("edge").to_string(),
+                            clause.get_f64(2).unwrap_or(0.5),
+                        )
+                    }
+                    "keepout" => {
+                        keepout = true;
+                        for rule in clause.children().unwrap_or_default().iter().skip(1) {
+                            let kind = rule.head().context("zone keepout contains a non-list")?;
+                            let denied = match rule.get(1).and_then(SexpNode::as_str) {
+                                Some("not_allowed") => true,
+                                Some("allowed") => false,
+                                other => {
+                                    bail!("zone keepout '{kind}' value {other:?} is not recognised")
+                                }
+                            };
+                            match kind {
+                                "tracks" => area.keepout_tracks = denied,
+                                "vias" => area.keepout_vias = denied,
+                                "pads" => area.keepout_pads = denied,
+                                "copperpour" => area.keepout_copper = denied,
+                                "footprints" => area.keepout_footprints = denied,
+                                other => bail!("zone keepout '{other}' is not supported"),
+                            }
+                        }
+                    }
+                    "placement" => {
+                        for rule in clause.children().unwrap_or_default().iter().skip(1) {
+                            match rule.head() {
+                                Some("enabled") => {
+                                    area.placement_enabled =
+                                        rule.get(1).and_then(SexpNode::as_str) == Some("yes")
+                                }
+                                Some("sheetname") => {
+                                    area.placement_sheet = rule
+                                        .get(1)
+                                        .and_then(SexpNode::as_str)
+                                        .unwrap_or_default()
+                                        .to_string()
+                                }
+                                other => bail!("zone placement rule {other:?} is not supported"),
+                            }
+                        }
+                    }
+                    "polygon" => area.outlines.push(
+                        clause
+                            .find("pts")
+                            .context("zone polygon has no points")?
+                            .children()
+                            .unwrap_or_default()
+                            .iter()
+                            .skip(1)
+                            .map(|xy| {
+                                if xy.head() != Some("xy") {
+                                    bail!("zone polygon contains a non-xy point");
+                                }
+                                Ok((
+                                    xy.get_f64(1).context("zone point has no x")?,
+                                    xy.get_f64(2).context("zone point has no y")?,
+                                ))
+                            })
+                            .collect::<Result<_>>()?,
+                    ),
+                    "uuid"
+                    | "tstamp"
+                    | "net"
+                    | "net_name"
+                    | "connect_pads"
+                    | "min_thickness"
+                    | "fill"
+                    | "filled_areas_thickness"
+                    | "attr" => {}
+                    other => bail!("footprint zone clause '{other}' is not supported"),
+                }
+            }
+            if !keepout {
+                bail!("footprint zone without keepout rules is not supported");
+            }
+            if area.outlines.is_empty() {
+                bail!("footprint zone has no polygon");
+            }
+            if area.layers.is_empty() {
+                bail!("footprint zone names no layer");
+            }
+            Ok(area)
+        })
+        .collect()
+}
+
 /// The library description and keywords. KiCad keeps these on the footprint
 /// definition, not the instance, in the same message type as the attributes.
 pub(crate) fn description_and_keywords(

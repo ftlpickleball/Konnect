@@ -24,6 +24,8 @@ struct LibraryFootprint {
     pads: Vec<konnect_ipc::IpcPadDefinition>,
     graphics: Vec<konnect_ipc::IpcGraphicDefinition>,
     models: Vec<kiapi::board::types::Footprint3DModel>,
+    rule_areas: Vec<konnect_ipc::IpcRuleAreaDefinition>,
+    overrides: kiapi::board::types::FootprintDesignRuleOverrides,
 }
 
 #[derive(Debug)]
@@ -41,6 +43,7 @@ enum ChangedDomain {
     Attributes,
     Metadata,
     Models,
+    RuleAreas,
 }
 
 #[derive(Debug)]
@@ -171,7 +174,9 @@ pub(crate) fn tool() -> ToolDef {
         "Plan or atomically apply KiCad's Update Footprints from Library operation to placed \
          footprints on the live board. Defaults to a non-mutating dry run; apply requires its \
          exact plan revision. Preserves placed-instance state and pad nets while refreshing \
-         supported library-owned content.",
+         supported library-owned content: pads (custom shapes, mask, paste, clearance and \
+         thermal overrides), drawings, rule areas, footprint overrides and 3D models. Placed \
+         field text (Datasheet, Description, user fields) is kept; library-only fields are added.",
         json!({
             "type": "object",
             "properties": {
@@ -767,6 +772,8 @@ fn parse_library_footprint(library_id: &str, source: &str) -> Result<LibraryFoot
         pads,
         graphics,
         models,
+        rule_areas: super::library_footprint::rule_areas(&root)?,
+        overrides: super::library_footprint::overrides(&root)?,
     })
 }
 
@@ -1142,6 +1149,14 @@ fn validate_supported_children(root: &konnect_sexp::SexpNode) -> Result<()> {
             "version" | "generator" | "generator_version" | "layer" | "descr" | "tags" | "attr"
             | "property" | "fp_text" | "fp_line" | "fp_rect" | "fp_circle" | "fp_arc"
             | "fp_poly" | "pad" | "model" => {}
+            // Read by `library_footprint::overrides` and `rule_areas`.
+            "solder_mask_margin"
+            | "solder_paste_margin"
+            | "solder_paste_margin_ratio"
+            | "solder_paste_ratio"
+            | "clearance"
+            | "zone_connect"
+            | "zone" => {}
             // KiCad 10 writes these two flags into every footprint it saves
             // (all 15,428 official library files carry them, every one at its
             // default). At the default the typed rebuild loses nothing;
@@ -1414,13 +1429,15 @@ fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
         .get(3)
         .and_then(konnect_sexp::SexpNode::as_str)
         .context("footprint pad is missing its shape")?;
-    if !matches!(shape, "circle" | "rect" | "oval" | "roundrect") {
+    if !matches!(shape, "circle" | "rect" | "oval" | "roundrect" | "custom") {
         bail!("pad shape '{shape}' is not supported by typed library refresh");
     }
     for child in pad.children().unwrap_or_default().iter().skip(4) {
         let Some(tag) = child.head() else {
             continue;
         };
+        // Everything past `remove_unused_layers` is read by
+        // `pcb_components::extract_pad_definitions`, which refuses what it cannot carry.
         if !matches!(
             tag,
             "at" | "size"
@@ -1430,6 +1447,21 @@ fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
                 | "uuid"
                 | "tstamp"
                 | "remove_unused_layers"
+                | "chamfer_ratio"
+                | "chamfer"
+                | "options"
+                | "primitives"
+                | "solder_mask_margin"
+                | "solder_paste_margin"
+                | "solder_paste_margin_ratio"
+                | "solder_paste_ratio"
+                | "clearance"
+                | "zone_connect"
+                | "thermal_bridge_width"
+                | "thermal_width"
+                | "thermal_gap"
+                | "thermal_bridge_angle"
+                | "die_length"
         ) {
             bail!("pad clause '{tag}' is not supported by typed library refresh");
         }
@@ -1559,11 +1591,11 @@ fn build_updated_instance(
     definition.value_field = current_definition.value_field.clone();
     definition.datasheet_field = current_definition.datasheet_field.clone();
     definition.description_field = current_definition.description_field.clone();
-    apply_field_value(
+    fill_missing_field(
         &mut definition.datasheet_field,
         library.datasheet.as_deref(),
     );
-    apply_field_value(
+    fill_missing_field(
         &mut definition.description_field,
         library.description_field.as_deref(),
     );
@@ -1572,6 +1604,21 @@ fn build_updated_instance(
             konnect_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
         }),
     );
+    for area in &library.rule_areas {
+        let area = if is_back {
+            mirror_rule_area(area)?
+        } else {
+            area.clone()
+        };
+        definition
+            .items
+            .push(konnect_ipc::client::build_rule_area_item(
+                &area,
+                konnect_ipc::builders::nm_to_mm(position.x_nm),
+                konnect_ipc::builders::nm_to_mm(position.y_nm),
+                rotation,
+            )?);
+    }
     for item in &mut definition.items {
         if item.type_url.ends_with("kiapi.board.types.Pad") {
             let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice())?;
@@ -1607,11 +1654,14 @@ fn build_updated_instance(
         is_back,
     )?;
     updated.definition = Some(definition);
-    apply_field_value(&mut updated.datasheet_field, library.datasheet.as_deref());
-    apply_field_value(
+    // Update from Library keeps the board's field text (`resetTextContent` is
+    // off in update mode); the library fills only a field the board lacks.
+    fill_missing_field(&mut updated.datasheet_field, library.datasheet.as_deref());
+    fill_missing_field(
         &mut updated.description_field,
         library.description_field.as_deref(),
     );
+    updated.overrides = Some(library.overrides);
     let mut attributes = library.attributes.clone();
     if let Some(current_attributes) = current.attributes.as_ref() {
         attributes.not_in_schematic = current_attributes.not_in_schematic;
@@ -1628,10 +1678,17 @@ fn build_updated_instance(
     })
 }
 
-fn apply_field_value(field: &mut Option<kiapi::board::types::Field>, value: Option<&str>) {
+fn fill_missing_field(field: &mut Option<kiapi::board::types::Field>, value: Option<&str>) {
     let Some(value) = value else {
         return;
     };
+    if field
+        .as_ref()
+        .and_then(|field| field.text.as_ref())
+        .is_some()
+    {
+        return;
+    }
     field
         .get_or_insert_with(Default::default)
         .text
@@ -1649,10 +1706,6 @@ fn merge_custom_properties(
     footprint_rotation: f64,
     is_back: bool,
 ) -> Result<()> {
-    let library_names = library_properties
-        .iter()
-        .map(|field| field.name.as_str())
-        .collect::<BTreeSet<_>>();
     let mut current_names = BTreeSet::new();
     for item in current
         .items
@@ -1670,13 +1723,14 @@ fn merge_custom_properties(
                 field.name
             );
         }
-        if !library_names.contains(field.name.as_str()) {
-            // A field that exists only on the placed instance belongs to that
-            // instance. Preserve its complete typed representation verbatim.
-            updated.items.push(item.clone());
-        }
+        // The placed field wins, text and presentation, as in KiCad's update
+        // mode; only a library field the board lacks is added below.
+        updated.items.push(item.clone());
     }
     for property in library_properties {
+        if current_names.contains(&property.name) {
+            continue;
+        }
         let property =
             transform_library_property(property, footprint_position, footprint_rotation, is_back)?;
         updated.items.push(konnect_ipc::builders::pack_any(
@@ -1759,6 +1813,7 @@ fn readable_property_angle(degrees: f64) -> f64 {
     angle
 }
 
+/// A library pad flipped top-to-bottom, as `PAD::Flip` and `FlipPrimitives` do.
 pub(crate) fn mirror_pad(
     pad: &konnect_ipc::IpcPadDefinition,
 ) -> Result<konnect_ipc::IpcPadDefinition> {
@@ -1770,6 +1825,56 @@ pub(crate) fn mirror_pad(
         .iter()
         .map(|layer| flip_layer_name(layer))
         .collect::<Result<_>>()?;
+    let corners = pad.chamfer;
+    mirrored.chamfer = konnect_ipc::IpcChamferedCorners {
+        top_left: corners.bottom_left,
+        top_right: corners.bottom_right,
+        bottom_left: corners.top_left,
+        bottom_right: corners.top_right,
+    };
+    // Primitives have no layer of their own; only their geometry flips.
+    mirrored.primitives = pad
+        .primitives
+        .iter()
+        .map(|primitive| {
+            let mut flipped = mirror_graphic(primitive)?;
+            set_graphic_layer(&mut flipped, primitive.layer());
+            Ok(flipped)
+        })
+        .collect::<Result<_>>()?;
+    Ok(mirrored)
+}
+
+fn set_graphic_layer(graphic: &mut konnect_ipc::IpcGraphicDefinition, name: &str) {
+    use konnect_ipc::IpcGraphicDefinition as Graphic;
+    match graphic {
+        Graphic::Line { layer, .. }
+        | Graphic::Rect { layer, .. }
+        | Graphic::Circle { layer, .. }
+        | Graphic::Arc { layer, .. }
+        | Graphic::Poly { layer, .. }
+        | Graphic::Text { layer, .. } => *layer = name.to_string(),
+    }
+}
+
+/// A library rule area flipped top-to-bottom.
+pub(crate) fn mirror_rule_area(
+    area: &konnect_ipc::IpcRuleAreaDefinition,
+) -> Result<konnect_ipc::IpcRuleAreaDefinition> {
+    let mut mirrored = area.clone();
+    mirrored.layers = area
+        .layers
+        .iter()
+        .map(|layer| match layer.as_str() {
+            "F&B.Cu" => Ok(layer.clone()),
+            other => flip_layer_name(other),
+        })
+        .collect::<Result<_>>()?;
+    mirrored.outlines = area
+        .outlines
+        .iter()
+        .map(|outline| outline.iter().map(|&(x, y)| (x, -y)).collect())
+        .collect();
     Ok(mirrored)
 }
 
@@ -1947,12 +2052,30 @@ fn changed_domains(
     {
         changed.insert(ChangedDomain::Metadata);
     }
+    if normalized_items(current_definition, "Zone")?
+        != normalized_items(updated_definition, "Zone")?
+    {
+        changed.insert(ChangedDomain::RuleAreas);
+    }
     if library_owned_attributes(current.attributes.as_ref())
         != library_owned_attributes(updated.attributes.as_ref())
+        || normalized_overrides(current.overrides.as_ref())
+            != normalized_overrides(updated.overrides.as_ref())
     {
         changed.insert(ChangedDomain::Attributes);
     }
     Ok(changed)
+}
+
+/// KiCad always reports a zone connection; absent and inherited are one state.
+fn normalized_overrides(
+    overrides: Option<&kiapi::board::types::FootprintDesignRuleOverrides>,
+) -> kiapi::board::types::FootprintDesignRuleOverrides {
+    let mut overrides = overrides.cloned().unwrap_or_default();
+    if overrides.zone_connection == kiapi::board::types::ZoneConnectionStyle::ZcsUnknown as i32 {
+        overrides.zone_connection = kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32;
+    }
+    overrides
 }
 
 fn normalized_items(
@@ -1984,14 +2107,40 @@ fn normalized_items(
                     }) {
                         stack.drill = None;
                     }
+                    // KiCad reports an inherited connection and the shape's
+                    // default spoke angle for every pad without overrides.
                     if stack.zone_settings.as_ref().is_some_and(|settings| {
                         settings.zone_connection
                             == kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32
+                            && settings
+                                .thermal_spokes
+                                .as_ref()
+                                .is_none_or(|spokes| spokes.gap.is_none() && spokes.width.is_none())
                     }) {
                         stack.zone_settings = None;
                     }
+                    for outer in [&mut stack.front_outer_layers, &mut stack.back_outer_layers] {
+                        if outer.as_ref().is_some_and(|outer| {
+                            *outer == kiapi::board::types::PadStackOuterLayer::default()
+                        }) {
+                            *outer = None;
+                        }
+                    }
                 }
                 Ok(pad.encode_to_vec())
+            } else if suffix == "Zone" {
+                let mut zone = kiapi::board::types::Zone::decode(item.value.as_slice())?;
+                zone.id = None;
+                zone.parent = None;
+                zone.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
+                zone.filled = false;
+                zone.filled_polygons.clear();
+                zone.layer_properties.clear();
+                zone.layers.sort_unstable();
+                if let Some(outline) = zone.outline.as_mut() {
+                    normalize_polyset(outline);
+                }
+                Ok(zone.encode_to_vec())
             } else if suffix == "Field" {
                 let mut field = kiapi::board::types::Field::decode(item.value.as_slice())?;
                 field.id = None;
@@ -2591,7 +2740,7 @@ mod tests {
         assert_eq!(updated.locked, current.locked);
         assert_eq!(updated.reference_field, current.reference_field);
         assert_eq!(updated.value_field, current.value_field);
-        assert_eq!(field_text(&updated.datasheet_field), "new-datasheet.pdf");
+        assert_eq!(field_text(&updated.datasheet_field), "placed-datasheet");
         assert_eq!(
             updated
                 .datasheet_field
@@ -2606,10 +2755,7 @@ mod tests {
                 .and_then(|text| text.text.as_ref())
                 .and_then(|text| text.attributes.as_ref())
         );
-        assert_eq!(
-            field_text(&updated.description_field),
-            "new field description"
-        );
+        assert_eq!(field_text(&updated.description_field), "placed-description");
         let attributes = updated.attributes.as_ref().unwrap();
         let current_attributes = current.attributes.as_ref().unwrap();
         assert_eq!(
@@ -2626,7 +2772,11 @@ mod tests {
             attributes.mounting_style,
             kiapi::board::types::FootprintMountingStyle::FmsSmd as i32
         );
-        assert_eq!(updated.overrides, current.overrides);
+        assert_eq!(
+            updated.overrides,
+            Some(library.overrides),
+            "update mode resets overrides to the library's"
+        );
         assert_eq!(updated.symbol_path, current.symbol_path);
         assert_eq!(updated.symbol_sheet_name, current.symbol_sheet_name);
         assert_eq!(updated.symbol_sheet_filename, current.symbol_sheet_filename);
@@ -2715,8 +2865,10 @@ mod tests {
         assert!(prepared.changed_domains.contains(&ChangedDomain::Models));
     }
 
+    /// Update mode keeps every placed field verbatim, library-named or not,
+    /// and adds the library fields the board lacks.
     #[test]
-    fn merge_preserves_instance_only_properties_and_refreshes_library_properties() {
+    fn merge_keeps_every_placed_property_and_adds_library_only_ones() {
         let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
         let instance_only = field("InstanceNote", "keep this", 105.0, 55.0, false);
         let stale_library_property = field("AssemblyVendor", "old library value", 99.0, 49.0, true);
@@ -2742,7 +2894,7 @@ mod tests {
                 .iter()
                 .map(|property| property.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["InstanceNote", "KiLib_Generator", "AssemblyVendor"]
+            vec!["InstanceNote", "AssemblyVendor", "KiLib_Generator"]
         );
         assert_eq!(
             properties
@@ -2752,13 +2904,11 @@ mod tests {
             &instance_only
         );
         assert_eq!(
-            field_text_value(
-                properties
-                    .iter()
-                    .find(|property| property.name == "AssemblyVendor")
-                    .unwrap()
-            ),
-            "Example Assembly"
+            properties
+                .iter()
+                .find(|property| property.name == "AssemblyVendor")
+                .unwrap(),
+            &stale_library_property
         );
         assert!(prepared.changed_domains.contains(&ChangedDomain::Metadata));
     }
@@ -2935,6 +3085,287 @@ mod tests {
         assert!(message.contains("request was not sent"), "{message}");
     }
 
+    fn updated_instance(
+        current: &kiapi::board::types::FootprintInstance,
+        library_source: &str,
+    ) -> kiapi::board::types::FootprintInstance {
+        let library = parse_library_footprint("Test:Socket", library_source).unwrap();
+        let prepared = build_updated_instance(
+            current,
+            &library,
+            &BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap()
+    }
+
+    /// Update from Library keeps the text of every field the board already has
+    /// (`resetTextContent` is off in update mode) and adds library-only ones.
+    #[test]
+    fn a_library_update_keeps_board_field_text_and_adds_library_only_fields() {
+        let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+        current
+            .definition
+            .as_mut()
+            .unwrap()
+            .items
+            .push(builders::pack_any(
+                &field("AssemblyVendor", "Board Assembly", 100.0, 50.0, false),
+                "kiapi.board.types.Field",
+            ));
+        let blank_library = KICAD_LIBRARY_FOOTPRINT
+            .replacen(
+                "\"Datasheet\" \"new-datasheet.pdf\"",
+                "\"Datasheet\" \"\"",
+                1,
+            )
+            .replacen(
+                "\"Description\" \"new field description\"",
+                "\"Description\" \"\"",
+                1,
+            );
+
+        for library in [KICAD_LIBRARY_FOOTPRINT, blank_library.as_str()] {
+            let updated = updated_instance(&current, library);
+
+            assert_eq!(field_text(&updated.datasheet_field), "placed-datasheet");
+            assert_eq!(field_text(&updated.description_field), "placed-description");
+            let fields = decoded_custom_fields(&updated)
+                .iter()
+                .map(|field| (field.name.clone(), field_text_value(field).to_string()))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(fields["AssemblyVendor"], "Board Assembly");
+            assert_eq!(fields["KiLib_Generator"], "konnect_test_generator");
+        }
+    }
+
+    /// `LIBRARY_FOOTPRINT` plus a custom pad carrying every pad override the
+    /// project libraries use.
+    fn library_with_custom_pad() -> String {
+        LIBRARY_FOOTPRINT.replacen(
+            "  (fp_text reference",
+            r#"  (pad "4" smd custom (at 1 1 90) (size 0.2 0.2)
+    (layers "F.Cu" "F.Mask" "F.Paste")
+    (solder_mask_margin 0.05) (solder_paste_margin -0.02) (solder_paste_margin_ratio -0.1)
+    (clearance 0.1) (zone_connect 2) (thermal_bridge_width 0.3) (thermal_gap 0.4)
+    (options (clearance outline) (anchor circle))
+    (primitives
+      (gr_poly (pts (xy -0.2 -0.1) (xy 0.2 -0.1) (xy 0.2 0.15)) (width 0) (fill yes))))
+  (pad "5" smd roundrect (at 3 3) (size 1 0.5) (layers "F.Cu" "F.Mask")
+    (roundrect_rratio 0.25) (chamfer_ratio 0.2) (chamfer top_left bottom_right))
+  (fp_text reference"#,
+            1,
+        )
+    }
+
+    fn pad_numbered<'a>(
+        pads: &'a [kiapi::board::types::Pad],
+        number: &str,
+    ) -> &'a kiapi::board::types::PadStack {
+        pads.iter()
+            .find(|pad| pad.number == number)
+            .and_then(|pad| pad.pad_stack.as_ref())
+            .unwrap_or_else(|| panic!("pad {number} missing"))
+    }
+
+    /// Custom pads, chamfers and per-pad mask, paste, clearance and thermal
+    /// overrides are rebuilt from the library, not refused or dropped.
+    #[test]
+    fn custom_pads_and_pad_overrides_are_rebuilt_from_the_library() {
+        use kiapi::board::types::{PadStackShape, ZoneConnectionStyle};
+
+        let source = library_with_custom_pad();
+        for layer in [
+            kiapi::board::types::BoardLayer::BlFCu,
+            kiapi::board::types::BoardLayer::BlBCu,
+        ] {
+            let updated = updated_instance(&current_instance(layer), &source);
+            let pads = decoded_pads(&updated);
+
+            let custom_pad = pads.iter().find(|pad| pad.number == "4").unwrap();
+            assert_eq!(
+                custom_pad.copper_clearance_override,
+                Some(builders::distance(0.1))
+            );
+            let stack = pad_numbered(&pads, "4");
+            let copper = &stack.copper_layers[0];
+            assert_eq!(copper.shape, PadStackShape::PssCustom as i32);
+            assert_eq!(copper.custom_anchor_shape, PadStackShape::PssCircle as i32);
+            assert_eq!(copper.custom_shapes.len(), 1);
+            let Some(kiapi::common::types::graphic_shape::Geometry::Polygon(polygon)) = copper
+                .custom_shapes[0]
+                .shape
+                .as_ref()
+                .and_then(|shape| shape.geometry.clone())
+            else {
+                panic!("primitive is not a polygon");
+            };
+            let last = polygon.polygons[0].outline.as_ref().unwrap().nodes[2];
+            let Some(kiapi::common::types::poly_line_node::Geometry::Point(last)) = last.geometry
+            else {
+                panic!("polygon node is not a point");
+            };
+            let expected_y = if layer == kiapi::board::types::BoardLayer::BlBCu {
+                -0.15
+            } else {
+                0.15
+            };
+            assert_eq!(
+                (last.x_nm, last.y_nm),
+                (builders::mm_to_nm(0.2), builders::mm_to_nm(expected_y)),
+                "primitives stay pad-local, mirrored on the back"
+            );
+            for outer in [&stack.front_outer_layers, &stack.back_outer_layers] {
+                let outer = outer.as_ref().unwrap();
+                assert_eq!(
+                    outer
+                        .solder_mask_settings
+                        .as_ref()
+                        .unwrap()
+                        .solder_mask_margin,
+                    Some(builders::distance(0.05))
+                );
+                let paste = outer.solder_paste_settings.as_ref().unwrap();
+                assert_eq!(paste.solder_paste_margin, Some(builders::distance(-0.02)));
+                assert_eq!(
+                    paste.solder_paste_margin_ratio.as_ref().unwrap().value,
+                    -0.1
+                );
+            }
+            let zone = stack.zone_settings.as_ref().unwrap();
+            assert_eq!(zone.zone_connection, ZoneConnectionStyle::ZcsFull as i32);
+            let spokes = zone.thermal_spokes.as_ref().unwrap();
+            assert_eq!(spokes.gap, Some(builders::distance(0.4)));
+            assert_eq!(spokes.width, Some(builders::distance(0.3)));
+            assert_eq!(spokes.angle.as_ref().unwrap().value_degrees, 45.0);
+
+            let chamfered = &pad_numbered(&pads, "5").copper_layers[0];
+            assert_eq!(chamfered.chamfer_ratio, 0.2);
+            let corners = chamfered.chamfered_corners.as_ref().unwrap();
+            let back = layer == kiapi::board::types::BoardLayer::BlBCu;
+            assert_eq!(
+                (corners.top_left, corners.bottom_right),
+                (!back, !back),
+                "a back-side flip swaps top and bottom chamfers"
+            );
+            assert_eq!((corners.bottom_left, corners.top_right), (back, back));
+        }
+    }
+
+    /// Footprint rule areas and footprint-level overrides come from the
+    /// library (`resetClearanceOverrides` is on in update mode).
+    #[test]
+    fn rule_areas_and_footprint_overrides_are_rebuilt_from_the_library() {
+        let source = LIBRARY_FOOTPRINT.replacen(
+            "  (attr smd",
+            r#"  (solder_mask_margin 0.07)
+  (zone (layer "F.Cu") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25)
+    (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed)
+      (copperpour not_allowed) (footprints allowed))
+    (placement (enabled no) (sheetname ""))
+    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 0))
+    (polygon (pts (xy 1.1 -0.95) (xy -1 -0.95) (xy -1 0.95) (xy 1.1 0.95))))
+  (attr smd"#,
+            1,
+        );
+        let current = current_instance(kiapi::board::types::BoardLayer::BlBCu);
+
+        let updated = updated_instance(&current, &source);
+
+        let overrides = updated.overrides.as_ref().unwrap();
+        assert_eq!(
+            overrides.solder_mask.as_ref().unwrap().solder_mask_margin,
+            Some(builders::distance(0.07))
+        );
+        assert_eq!(
+            overrides.copper_clearance, None,
+            "board-only override reset"
+        );
+        let zones = updated
+            .definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| item.type_url.ends_with("kiapi.board.types.Zone"))
+            .map(|item| kiapi::board::types::Zone::decode(item.value.as_slice()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(zones.len(), 1);
+        let zone = &zones[0];
+        assert_eq!(
+            zone.r#type,
+            kiapi::board::types::ZoneType::ZtRuleArea as i32
+        );
+        assert_eq!(
+            zone.layers,
+            vec![kiapi::board::types::BoardLayer::BlBCu as i32],
+            "a back-side footprint's rule area moves to the back"
+        );
+        let Some(kiapi::board::types::zone::Settings::RuleAreaSettings(rules)) = &zone.settings
+        else {
+            panic!("not a rule area");
+        };
+        assert!(rules.keepout_tracks && rules.keepout_vias && rules.keepout_pads);
+        assert!(rules.keepout_copper && !rules.keepout_footprints);
+        let first = zone.outline.as_ref().unwrap().polygons[0]
+            .outline
+            .as_ref()
+            .unwrap()
+            .nodes[0];
+        let Some(kiapi::common::types::poly_line_node::Geometry::Point(first)) = first.geometry
+        else {
+            panic!("outline node is not a point");
+        };
+        let expected = konnect_sexp::geometry::transform_pad(1.1, 0.95, 100.0, 50.0, 37.0);
+        assert!((builders::nm_to_mm(first.x_nm) - expected.0).abs() < 1e-6);
+        assert!((builders::nm_to_mm(first.y_nm) - expected.1).abs() < 1e-6);
+    }
+
+    /// A refresh of a refreshed footprint changes nothing, custom pads and
+    /// rule areas included.
+    #[test]
+    fn rebuilding_custom_pads_and_rule_areas_is_a_noop_at_every_rotation_and_side() {
+        let source = library_with_custom_pad().replacen(
+            "  (attr smd",
+            r#"  (zone (layer "F.Cu") (hatch edge 0.5)
+    (keepout (tracks not_allowed) (vias allowed) (pads allowed)
+      (copperpour not_allowed) (footprints allowed))
+    (polygon (pts (xy 1 -1) (xy -1 -1) (xy -1 1))))
+  (attr smd"#,
+            1,
+        );
+        let library = parse_library_footprint("Test:Socket", &source).unwrap();
+        let net_codes = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
+        for layer in [
+            kiapi::board::types::BoardLayer::BlFCu,
+            kiapi::board::types::BoardLayer::BlBCu,
+        ] {
+            for rotation in [0.0, 90.0, 37.0] {
+                let mut current = current_instance(layer);
+                current.orientation = Some(kiapi::common::types::Angle {
+                    value_degrees: rotation,
+                });
+                let first =
+                    build_updated_instance(&current, &library, &net_codes, &BTreeSet::new())
+                        .unwrap();
+                let applied =
+                    kiapi::board::types::FootprintInstance::decode(first.item.value.as_slice())
+                        .unwrap();
+
+                let second =
+                    build_updated_instance(&applied, &library, &net_codes, &BTreeSet::new())
+                        .unwrap();
+
+                assert!(
+                    second.changed_domains.is_empty(),
+                    "{layer:?} at {rotation} degrees changed again: {:?}",
+                    second.changed_domains
+                );
+            }
+        }
+    }
+
     #[test]
     fn parser_rejects_lossy_graphic_and_pad_clauses() {
         let dashed = LIBRARY_FOOTPRINT.replace(
@@ -2944,15 +3375,13 @@ mod tests {
         let error = parse_library_footprint("Test:Socket", &dashed).unwrap_err();
         assert!(error.to_string().contains("stroke type"), "{error:#}");
 
-        let solder_margin = LIBRARY_FOOTPRINT.replace(
+        // The IPC pad message has no fabrication property.
+        let fab_property = LIBRARY_FOOTPRINT.replace(
             "(roundrect_rratio 0.2))",
-            "(roundrect_rratio 0.2) (solder_mask_margin 0.05))",
+            "(roundrect_rratio 0.2) (property pad_prop_heatsink))",
         );
-        let error = parse_library_footprint("Test:Socket", &solder_margin).unwrap_err();
-        assert!(
-            error.to_string().contains("solder_mask_margin"),
-            "{error:#}"
-        );
+        let error = parse_library_footprint("Test:Socket", &fab_property).unwrap_err();
+        assert!(error.to_string().contains("property"), "{error:#}");
     }
 
     #[test]
@@ -3374,8 +3803,9 @@ mod tests {
         assert!(second.prepared_items.is_empty());
     }
 
+    /// The placed Datasheet wins, so a library Datasheet edit changes nothing.
     #[test]
-    fn datasheet_only_library_change_is_reported_as_metadata() {
+    fn a_library_datasheet_change_leaves_the_placed_datasheet() {
         let base = parse_library_footprint("Test:Socket", LIBRARY_FOOTPRINT).unwrap();
         let current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
         let net_codes = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
@@ -3388,11 +3818,11 @@ mod tests {
         let changed = parse_library_footprint("Test:Socket", &changed_source).unwrap();
 
         let prepared = build_updated_instance(&applied, &changed, &net_codes, &routed).unwrap();
+        let updated =
+            kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap();
 
-        assert_eq!(
-            prepared.changed_domains,
-            BTreeSet::from([ChangedDomain::Metadata])
-        );
+        assert_eq!(prepared.changed_domains, BTreeSet::new());
+        assert_eq!(field_text(&updated.datasheet_field), "placed-datasheet");
     }
 
     #[test]

@@ -107,8 +107,9 @@ Follow this sequence for a clean PCB workflow:
    is gone and keeps board-only ones. A conflict is
    non-mutating; resolve it and rerun the dry run. A diagnostic about a library
    footprint names that footprint and every part that needs it: when the footprint
-   cannot be placed (custom-shape pads are not supported), assign those parts a
-   footprint without them; when the schematic connects a pad the footprint does not
+   cannot be placed (for example a custom pad with `convexhull` zone clearance, a
+   pad fabrication property, or a footprint copper zone), assign those parts a
+   footprint without it; when the schematic connects a pad the footprint does not
    have, fix the symbol or the footprint choice. A successful apply is one KiCad
    undo entry, so Ctrl-Z reverses the whole update.
 3. **Refresh changed libraries** — when a linked footprint library changed, use

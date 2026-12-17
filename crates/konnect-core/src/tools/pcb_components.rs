@@ -229,11 +229,20 @@ pub(crate) fn extract_pad_definitions(
                     .and_then(konnect_sexp::SexpNode::as_str)
                     .ok_or_else(|| anyhow::anyhow!("footprint pad is missing {label}"))
             };
-            let shape = required(3, "shape")?.to_string();
-            if shape == "custom" {
-                anyhow::bail!(
-                    "custom-shape pads are not supported by KiCad 10's typed placement path"
-                );
+            let mut shape = required(3, "shape")?.to_string();
+            let (anchor_shape, primitives) = if shape == "custom" {
+                custom_pad_shape(pad)?
+            } else {
+                (None, Vec::new())
+            };
+            let chamfer_ratio = pad.find_f64("chamfer_ratio").unwrap_or(0.0);
+            let chamfer = chamfered_corners(pad)?;
+            // The file writes a chamfered pad as `roundrect`; KiCad's parser
+            // turns any chamfer into CHAMFERED_RECT.
+            if shape == "roundrect"
+                && (chamfer_ratio > 0.0 || chamfer != konnect_ipc::IpcChamferedCorners::default())
+            {
+                shape = "chamfered_rect".to_string();
             }
             let at = pad
                 .find("at")
@@ -290,9 +299,158 @@ pub(crate) fn extract_pad_definitions(
                 drill_oval,
                 layers,
                 roundrect_ratio: pad.find_f64("roundrect_rratio").unwrap_or(0.0),
+                chamfer_ratio,
+                chamfer,
+                anchor_shape,
+                primitives,
+                overrides: pad_overrides(pad)?,
             })
         })
         .collect()
+}
+
+fn chamfered_corners(
+    pad: &konnect_sexp::SexpNode,
+) -> anyhow::Result<konnect_ipc::IpcChamferedCorners> {
+    let mut corners = konnect_ipc::IpcChamferedCorners::default();
+    let Some(chamfer) = pad.find("chamfer") else {
+        return Ok(corners);
+    };
+    for corner in chamfer.children().unwrap_or_default().iter().skip(1) {
+        match corner.as_str() {
+            Some("top_left") => corners.top_left = true,
+            Some("top_right") => corners.top_right = true,
+            Some("bottom_left") => corners.bottom_left = true,
+            Some("bottom_right") => corners.bottom_right = true,
+            other => anyhow::bail!("pad chamfer corner {other:?} is not recognised"),
+        }
+    }
+    Ok(corners)
+}
+
+/// The rule overrides a pad carries, by their file-format names (and the
+/// pre-KiCad 7 aliases KiCad still reads).
+fn pad_overrides(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPadOverrides> {
+    let number = |tags: &[&str]| -> anyhow::Result<Option<f64>> {
+        for tag in tags {
+            if let Some(node) = pad.find(tag) {
+                let value = node
+                    .get_f64(1)
+                    .filter(|value| value.is_finite())
+                    .with_context(|| format!("pad '{tag}' is not a number"))?;
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    let zone_connect = number(&["zone_connect"])?
+        .map(|value| match value as i32 {
+            connect @ 0..=3 if value.fract() == 0.0 => Ok(connect),
+            _ => Err(anyhow::anyhow!(
+                "pad 'zone_connect {value}' is not recognised"
+            )),
+        })
+        .transpose()?;
+    Ok(konnect_ipc::IpcPadOverrides {
+        clearance: number(&["clearance"])?,
+        solder_mask_margin: number(&["solder_mask_margin"])?,
+        solder_paste_margin: number(&["solder_paste_margin"])?,
+        solder_paste_margin_ratio: number(&["solder_paste_margin_ratio", "solder_paste_ratio"])?,
+        zone_connect,
+        thermal_bridge_width: number(&["thermal_bridge_width", "thermal_width"])?,
+        thermal_gap: number(&["thermal_gap"])?,
+        thermal_bridge_angle: number(&["thermal_bridge_angle"])?,
+        die_length: number(&["die_length"])?,
+    })
+}
+
+/// Anchor and primitives of a `custom` pad. Only the default `outline` zone
+/// clearance is sent: the IPC pad message has no field for `convexhull`.
+fn custom_pad_shape(
+    pad: &konnect_sexp::SexpNode,
+) -> anyhow::Result<(Option<String>, Vec<konnect_ipc::IpcGraphicDefinition>)> {
+    use konnect_ipc::IpcGraphicDefinition as Graphic;
+
+    let mut anchor = "rect".to_string();
+    if let Some(options) = pad.find("options") {
+        if let Some(clearance) = options.find_str("clearance") {
+            if clearance != "outline" {
+                anyhow::bail!("custom pad clearance '{clearance}' cannot be sent over IPC");
+            }
+        }
+        if let Some(shape) = options.find_str("anchor") {
+            if !matches!(shape, "rect" | "circle") {
+                anyhow::bail!("custom pad anchor '{shape}' is not recognised");
+            }
+            anchor = shape.to_string();
+        }
+    }
+    let primitives = pad
+        .find("primitives")
+        .context("custom pad has no primitives")?;
+    let mut shapes = Vec::new();
+    for primitive in primitives.children().unwrap_or_default().iter().skip(1) {
+        let kind = primitive
+            .head()
+            .context("custom pad primitive is not a list")?;
+        let width = primitive
+            .find_f64("width")
+            .or_else(|| primitive.find("stroke").and_then(|s| s.find_f64("width")))
+            .unwrap_or(0.0);
+        let filled = matches!(primitive.find_str("fill"), Some("yes" | "solid"));
+        let point = |tag: &str| graphic_point(primitive, tag, kind);
+        shapes.push(match kind {
+            "gr_poly" => Graphic::Poly {
+                points: primitive
+                    .find("pts")
+                    .context("custom pad gr_poly has no points")?
+                    .find_all("xy")
+                    .into_iter()
+                    .map(|xy| {
+                        Ok((
+                            xy.get_f64(1).context("gr_poly point has no x")?,
+                            xy.get_f64(2).context("gr_poly point has no y")?,
+                        ))
+                    })
+                    .collect::<anyhow::Result<_>>()?,
+                layer: "F.Cu".to_string(),
+                width,
+                filled,
+            },
+            "gr_rect" => Graphic::Rect {
+                start: point("start")?,
+                end: point("end")?,
+                layer: "F.Cu".to_string(),
+                width,
+                filled,
+            },
+            "gr_circle" => Graphic::Circle {
+                center: point("center")?,
+                end: point("end")?,
+                layer: "F.Cu".to_string(),
+                width,
+                filled,
+            },
+            "gr_line" => Graphic::Line {
+                start: point("start")?,
+                end: point("end")?,
+                layer: "F.Cu".to_string(),
+                width,
+            },
+            "gr_arc" => Graphic::Arc {
+                start: point("start")?,
+                mid: point("mid")?,
+                end: point("end")?,
+                layer: "F.Cu".to_string(),
+                width,
+            },
+            other => anyhow::bail!("custom pad primitive '{other}' is not supported"),
+        });
+    }
+    if shapes.is_empty() {
+        anyhow::bail!("custom pad has no primitives");
+    }
+    Ok((Some(anchor), shapes))
 }
 
 // ─── Footprint graphics extraction ───────────────────────────────────────────

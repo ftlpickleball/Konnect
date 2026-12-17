@@ -340,7 +340,7 @@ pub struct IpcFootprintPlacement {
     pub rotation: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IpcPadDefinition {
     pub number: String,
     pub pad_type: String,
@@ -355,6 +355,55 @@ pub struct IpcPadDefinition {
     pub drill_oval: bool,
     pub layers: Vec<String>,
     pub roundrect_ratio: f64,
+    /// Fraction of the short side cut from each chamfered corner.
+    pub chamfer_ratio: f64,
+    pub chamfer: IpcChamferedCorners,
+    /// Anchor shape of a `custom` pad: "rect" or "circle".
+    pub anchor_shape: Option<String>,
+    /// Shapes of a `custom` pad, pad-local and unrotated, as the file stores them.
+    pub primitives: Vec<IpcGraphicDefinition>,
+    pub overrides: IpcPadOverrides,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IpcChamferedCorners {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+}
+
+/// Per-pad overrides of board rules, in mm (ratio unitless); `None` inherits.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IpcPadOverrides {
+    pub clearance: Option<f64>,
+    pub solder_mask_margin: Option<f64>,
+    pub solder_paste_margin: Option<f64>,
+    pub solder_paste_margin_ratio: Option<f64>,
+    /// File-format `zone_connect` value: 0 none, 1 thermal, 2 solid, 3 THT thermal.
+    pub zone_connect: Option<i32>,
+    pub thermal_bridge_width: Option<f64>,
+    pub thermal_gap: Option<f64>,
+    pub thermal_bridge_angle: Option<f64>,
+    pub die_length: Option<f64>,
+}
+
+/// A footprint rule area in footprint-local mm, as a library file stores it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IpcRuleAreaDefinition {
+    pub name: String,
+    pub priority: u32,
+    pub layers: Vec<String>,
+    pub outlines: Vec<Vec<(f64, f64)>>,
+    pub keepout_copper: bool,
+    pub keepout_vias: bool,
+    pub keepout_tracks: bool,
+    pub keepout_pads: bool,
+    pub keepout_footprints: bool,
+    pub placement_enabled: bool,
+    pub placement_sheet: String,
+    /// `hatch` style ("none", "edge", "full") and pitch in mm.
+    pub border: (String, f64),
 }
 
 /// A footprint graphic item in footprint-local coordinates (mm), parsed from
