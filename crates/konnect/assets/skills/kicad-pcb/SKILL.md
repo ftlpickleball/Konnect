@@ -104,7 +104,8 @@ Follow this sequence for a clean PCB workflow:
    copied to its footprint; footprint-only fields stay.
    A changed footprint is replaced at the same pose and side (`replace_footprints`,
    default true); `delete_unmatched: true` removes footprints whose symbol
-   is gone and keeps board-only ones. A conflict is
+   is gone and keeps board-only ones. A locked footprint is a conflict for either
+   unless `override_locks: true`. A conflict is
    non-mutating; resolve it and rerun the dry run. A diagnostic about a library
    footprint names that footprint and every part that needs it: when the footprint
    cannot be placed (for example a custom pad with `convexhull` zone clearance, a

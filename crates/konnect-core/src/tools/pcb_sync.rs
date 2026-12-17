@@ -224,14 +224,17 @@ struct SyncOptions {
     replace_footprints: bool,
     /// "Delete footprints with no symbols".
     delete_unmatched: bool,
+    /// "Override locks": replace or delete locked footprints.
+    override_locks: bool,
 }
 
 impl SyncOptions {
-    /// Tool defaults match the GUI dialog: replace on, delete off.
+    /// Tool defaults match the GUI dialog: replace on, delete off, locks honoured.
     fn from_args(args: &serde_json::Value) -> Self {
         Self {
             replace_footprints: args["replace_footprints"].as_bool().unwrap_or(true),
             delete_unmatched: args["delete_unmatched"].as_bool().unwrap_or(false),
+            override_locks: args["override_locks"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -893,6 +896,17 @@ fn plan_sync_with(
                 ));
                 continue;
             }
+            if footprint.locked && !options.override_locks {
+                diagnostics.push(conflict(
+                    "footprint_locked",
+                    format!(
+                        "{} is locked; cannot replace {} with {} without override_locks",
+                        component.reference, footprint.footprint_id, component.footprint_id
+                    ),
+                    Some(&component.reference),
+                ));
+                continue;
+            }
             let changed_pads = pad_net_changes(component, footprint, board, &mut diagnostics);
             changes.push(PlannedChange::Replace {
                 old_kiid: footprint.kiid.clone(),
@@ -966,6 +980,17 @@ fn plan_sync_with(
                 || footprint.symbol_path.is_none()
                 || footprint.not_in_schematic
             {
+                continue;
+            }
+            if footprint.locked && !options.override_locks {
+                diagnostics.push(conflict(
+                    "footprint_locked",
+                    format!(
+                        "{} is locked; cannot remove it without override_locks",
+                        footprint.reference
+                    ),
+                    Some(&footprint.reference),
+                ));
                 continue;
             }
             changes.push(PlannedChange::Remove {
@@ -6536,6 +6561,13 @@ mod tests {
     const REPLACE: SyncOptions = SyncOptions {
         replace_footprints: true,
         delete_unmatched: false,
+        override_locks: false,
+    };
+
+    /// `swapped_r1` is locked; these tests check that the lock is carried over.
+    const REPLACE_LOCKED: SyncOptions = SyncOptions {
+        override_locks: true,
+        ..REPLACE
     };
 
     fn one_resistor_design() -> ExportedDesign {
@@ -6562,7 +6594,7 @@ mod tests {
             "netlist",
             &one_resistor_design(),
             &board_with(vec![swapped_r1()]),
-            REPLACE,
+            REPLACE_LOCKED,
         );
 
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
@@ -6610,7 +6642,7 @@ mod tests {
             "netlist",
             &one_resistor_design(),
             &board_with(vec![footprint]),
-            REPLACE,
+            REPLACE_LOCKED,
         );
 
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
@@ -6642,7 +6674,7 @@ mod tests {
         old.position = Point { x: 12.0, y: 34.0 };
         old.layer = "B.Cu".to_string();
         let board = board_with(vec![old]);
-        let plan = plan_sync_with("netlist", &design, &board, REPLACE);
+        let plan = plan_sync_with("netlist", &design, &board, REPLACE_LOCKED);
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
         let snapshot = LiveSnapshot {
             state: board.clone(),
@@ -6748,7 +6780,7 @@ mod tests {
             unassigned: Vec::new(),
         };
         let board = board_with(vec![swapped_r1()]);
-        let plan = plan_sync_with("netlist", &design, &board, REPLACE);
+        let plan = plan_sync_with("netlist", &design, &board, REPLACE_LOCKED);
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
         let old = kiapi::board::types::FootprintInstance {
             symbol_sheet_name: "Power".to_string(),
@@ -6785,19 +6817,59 @@ mod tests {
         );
     }
 
-    /// The tool default replaces, as the GUI does; deletion stays opt-in.
+    /// The tool default replaces and honours locks, as the GUI does; deletion stays opt-in.
     #[test]
     fn tool_defaults_replace_and_keep_unmatched_footprints() {
         let options = SyncOptions::from_args(&serde_json::json!({}));
         assert!(options.replace_footprints);
         assert!(!options.delete_unmatched);
+        assert!(!options.override_locks);
 
         let options = SyncOptions::from_args(&serde_json::json!({
             "replace_footprints": false,
-            "delete_unmatched": true
+            "delete_unmatched": true,
+            "override_locks": true
         }));
         assert!(!options.replace_footprints);
         assert!(options.delete_unmatched);
+        assert!(options.override_locks);
+    }
+
+    /// F8 leaves a locked footprint unless "Override locks" is set
+    /// (`board_netlist_updater.cpp:366,2433`).
+    #[test]
+    fn a_locked_footprint_is_neither_replaced_nor_removed_without_override_locks() {
+        let mut orphan = board_resistor("R7", Some("/gone"));
+        orphan.locked = true;
+        let board = board_with(vec![swapped_r1(), orphan]);
+        let options = SyncOptions {
+            delete_unmatched: true,
+            ..REPLACE
+        };
+
+        let plan = plan_sync_with("netlist", &one_resistor_design(), &board, options);
+
+        assert_eq!(plan.status, PlanStatus::Conflict);
+        let locked = plan
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "footprint_locked")
+            .map(|diagnostic| diagnostic.reference.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(locked, [Some("R1"), Some("R7")], "{:?}", plan.diagnostics);
+
+        let plan = plan_sync_with(
+            "netlist",
+            &one_resistor_design(),
+            &board,
+            SyncOptions {
+                override_locks: true,
+                ..options
+            },
+        );
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        assert_eq!(plan.counts.replaced.planned, 1);
+        assert_eq!(plan.counts.removed.planned, 1);
     }
 
     /// Deletion removes footprints whose symbol is gone; footprints placed on
@@ -6846,7 +6918,7 @@ mod tests {
             &board_with(vec![swapped_r1(), board_resistor("R7", Some("/gone"))]),
             SyncOptions {
                 delete_unmatched: true,
-                ..REPLACE
+                ..REPLACE_LOCKED
             },
         );
         let value = response_json(&sync_response(&plan, "ready", 1, false));
@@ -6879,7 +6951,7 @@ mod tests {
             &board,
             SyncOptions {
                 delete_unmatched: true,
-                ..REPLACE
+                ..REPLACE_LOCKED
             },
         );
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
