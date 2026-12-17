@@ -541,6 +541,43 @@ fn text_stroke_width(node: &konnect_sexp::SexpNode) -> f64 {
         .unwrap_or_else(|| text_size(node) * 0.15)
 }
 
+/// Font face, justification and keep-upright of an `fp_text`, as KiCad 10 reads them.
+fn text_style(node: &konnect_sexp::SexpNode) -> konnect_ipc::IpcTextStyle {
+    use konnect_ipc::gen::kiapi::common::types::{HorizontalAlignment, VerticalAlignment};
+    let effects = node.find("effects");
+    let mut style = konnect_ipc::IpcTextStyle {
+        font_face: effects
+            .and_then(|effects| effects.find("font"))
+            .and_then(|font| font.find_str("face"))
+            .unwrap_or_default()
+            .to_string(),
+        horizontal: HorizontalAlignment::HaCenter,
+        vertical: VerticalAlignment::VaCenter,
+        // `(unlocked yes)`, or the legacy bare `unlocked` inside `(at …)`, turns keep-upright off.
+        keep_upright: Some(
+            node.find_str("unlocked") != Some("yes")
+                && !node.find("at").is_some_and(|at| {
+                    at.children()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|child| child.as_str() == Some("unlocked"))
+                }),
+        ),
+    };
+    if let Some(justify) = effects.and_then(|effects| effects.find("justify")) {
+        for token in justify.children().unwrap_or_default().iter().skip(1) {
+            match token.as_str() {
+                Some("left") => style.horizontal = HorizontalAlignment::HaLeft,
+                Some("right") => style.horizontal = HorizontalAlignment::HaRight,
+                Some("top") => style.vertical = VerticalAlignment::VaTop,
+                Some("bottom") => style.vertical = VerticalAlignment::VaBottom,
+                _ => {}
+            }
+        }
+    }
+    style
+}
+
 /// Text position and angle from `(at x y [rot])`.
 fn text_at(node: &konnect_sexp::SexpNode, kind: &str) -> anyhow::Result<((f64, f64), f64)> {
     let at = node
@@ -720,6 +757,7 @@ fn extract_graphic_definitions_with_properties(
             layer: graphic_layer(text, "fp_text")?,
             size: text_size(text),
             stroke_width_mm: text_stroke_width(text),
+            style: text_style(text),
         });
     }
     let properties = if include_properties {
@@ -750,6 +788,7 @@ fn extract_graphic_definitions_with_properties(
             layer,
             size: text_size(property),
             stroke_width_mm: text_stroke_width(property),
+            style: Default::default(),
         });
     }
     Ok(graphics)
