@@ -7,7 +7,7 @@ use crate::gen::kiapi;
 
 /// Converts millimeters to KiCAD nanometers.
 pub fn mm_to_nm(mm: f64) -> i64 {
-    (mm * 1_000_000.0) as i64
+    (mm * 1_000_000.0).round() as i64
 }
 
 /// Converts KiCAD nanometers to millimeters.
@@ -730,6 +730,12 @@ pub fn board_text_with_stroke_width(
 pub(crate) mod tests {
     use super::*;
     use kiapi::common::types::graphic_shape::Geometry;
+
+    #[test]
+    fn mm_to_nm_rounds_float_noise() {
+        assert_eq!(mm_to_nm(1.025), 1_025_000);
+        assert_eq!(mm_to_nm(-0.25 * (180f64.to_radians().cos())), 250_000);
+    }
 
     /// `layer_name` is the exact inverse of `layer_from_name` over every
     /// representable layer — computed runs included. The forward map was
