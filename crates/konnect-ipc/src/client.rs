@@ -4752,10 +4752,7 @@ fn pad_primitive(graphic: &IpcGraphicDefinition) -> kiapi::board::types::BoardGr
             width,
             filled,
             ..
-        } => {
-            let radius = ((end.0 - center.0).powi(2) + (end.1 - center.1).powi(2)).sqrt();
-            builders::board_circle(layer, *width, center.0, center.1, radius, *filled)
-        }
+        } => builders::board_circle_through(layer, *width, *center, *end, *filled),
         IpcGraphicDefinition::Arc {
             start,
             mid,
@@ -4968,16 +4965,10 @@ fn build_graphic_child(
             layer,
             width,
             filled,
-        } => {
-            let (cx, cy) = xf(*center);
-            // The radius is rotation-invariant; keep KiCAD's center +
-            // circumference-point encoding by re-deriving it from the length.
-            let radius = ((end.0 - center.0).powi(2) + (end.1 - center.1).powi(2)).sqrt();
-            builders::pack_any(
-                &builders::board_circle(layer, *width, cx, cy, radius, *filled),
-                SHAPE,
-            )
-        }
+        } => builders::pack_any(
+            &builders::board_circle_through(layer, *width, xf(*center), xf(*end), *filled),
+            SHAPE,
+        ),
         IpcGraphicDefinition::Arc {
             start,
             mid,
@@ -6390,6 +6381,28 @@ mod footprint_graphics_tests {
     /// their own layers, at absolute board coordinates rotated with the part.
     ///
     /// transform_pad at 90°: (lx, ly) → (x + ly, y − lx).
+    /// KiCad compares a circle's end point, not just its radius, against the
+    /// library, so the end must rotate with the part.
+    #[test]
+    fn rotated_circle_keeps_its_end_point_direction() {
+        let graphics = vec![IpcGraphicDefinition::Circle {
+            center: (0.0, 0.0),
+            end: (0.75, 0.0),
+            layer: "F.CrtYd".to_string(),
+            width: 0.05,
+            filled: false,
+        }];
+        let fp = build(&graphics, 100.0, 50.0, 180.0);
+        let geometry = shapes(&fp)[0].shape.as_ref().unwrap().geometry.clone().unwrap();
+        let kiapi::common::types::graphic_shape::Geometry::Circle(c) = geometry else {
+            panic!("expected Circle geometry, got {geometry:?}");
+        };
+        let (ex, ey) = konnect_sexp::geometry::transform_pad(0.75, 0.0, 100.0, 50.0, 180.0);
+        let radius_point = c.radius_point.unwrap();
+        assert_eq!(radius_point.x_nm, crate::builders::mm_to_nm(ex));
+        assert_eq!(radius_point.y_nm, crate::builders::mm_to_nm(ey));
+    }
+
     #[test]
     fn rotation_90_pretransforms_graphics_to_absolute_board_space() {
         let graphics = vec![
@@ -6551,10 +6564,9 @@ mod footprint_graphics_tests {
         assert_eq!(c.center.unwrap().x_nm, 10_000_000);
         assert_eq!(c.center.unwrap().y_nm, 9_000_000);
         // Radius 0.5 mm regardless of rotation.
-        assert_eq!(
-            c.radius_point.unwrap().x_nm - c.center.unwrap().x_nm,
-            500_000
-        );
+        let (center, edge) = (c.center.unwrap(), c.radius_point.unwrap());
+        let radius = ((edge.x_nm - center.x_nm) as f64).hypot((edge.y_nm - center.y_nm) as f64);
+        assert_eq!(radius.round() as i64, 500_000);
     }
 
     /// #117 guard for the pad path: the same PST_NORMAL rule that broke
