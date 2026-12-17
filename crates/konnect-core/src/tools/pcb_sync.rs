@@ -2775,14 +2775,30 @@ fn build_mutation_items(
                 footprint_id,
                 ..
             } => {
-                if !snapshot.items.contains_key(old_kiid) {
-                    bail!("planned footprint {old_kiid} disappeared");
-                }
+                let old_item = snapshot
+                    .items
+                    .get(old_kiid)
+                    .with_context(|| format!("planned footprint {old_kiid} disappeared"))?;
+                let old = konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(
+                    old_item.value.as_slice(),
+                )?;
                 let part = prepared
                     .get(footprint_id)
                     .with_context(|| format!("no prepared footprint for {footprint_id}"))?;
+                let created = build_added_footprint(change, part, &snapshot.net_codes)?;
+                let mut footprint =
+                    konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(
+                        created.value.as_slice(),
+                    )?;
+                // `ExchangeFootprint` keeps these from the replaced footprint.
+                footprint.symbol_sheet_name = old.symbol_sheet_name;
+                footprint.symbol_sheet_filename = old.symbol_sheet_filename;
+                footprint.symbol_footprint_filters = old.symbol_footprint_filters;
                 deletes.push(old_kiid.clone());
-                creates.push(build_added_footprint(change, part, &snapshot.net_codes)?);
+                creates.push(konnect_ipc::builders::pack_any(
+                    &footprint,
+                    "kiapi.board.types.FootprintInstance",
+                ));
             }
             PlannedChange::Remove { kiid, .. } => {
                 if !snapshot.items.contains_key(kiid) {
@@ -6714,6 +6730,59 @@ mod tests {
         assert!((built.position.y - 34.0).abs() < 1e-6);
         assert_eq!(built.rotation, 90.0);
         assert!(built.locked);
+    }
+
+    /// `ExchangeFootprint` copies sheet name, sheet file and footprint filters
+    /// from the replaced footprint (`pcb_edit_frame.cpp:3048-3050`).
+    #[test]
+    fn a_replacement_keeps_the_old_sheet_and_filters() {
+        use konnect_ipc::gen::kiapi;
+
+        let source = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
+        let part = prepare_footprint_source(source).unwrap();
+        let mut component = resistor("R1", "/sheet/existing");
+        component.footprint_id = "Capacitor_SMD:C_0603_1608Metric".to_string();
+        let design = ExportedDesign {
+            components: vec![component],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        };
+        let board = board_with(vec![swapped_r1()]);
+        let plan = plan_sync_with("netlist", &design, &board, REPLACE);
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        let old = kiapi::board::types::FootprintInstance {
+            symbol_sheet_name: "Power".to_string(),
+            symbol_sheet_filename: "power.kicad_sch".to_string(),
+            symbol_footprint_filters: "R_* C_*".to_string(),
+            ..Default::default()
+        };
+        let snapshot = LiveSnapshot {
+            state: board.clone(),
+            staging: StagingEvidence {
+                measured: true,
+                unavailable: Vec::new(),
+            },
+            items: BTreeMap::from([(
+                "R1-kiid".to_string(),
+                konnect_ipc::builders::pack_any(&old, "kiapi.board.types.FootprintInstance"),
+            )]),
+            net_codes: BTreeMap::new(),
+            document: Default::default(),
+        };
+        let prepared = BTreeMap::from([("Capacitor_SMD:C_0603_1608Metric".to_string(), part)]);
+
+        let (creates, _, _) = build_mutation_items(&plan, &prepared, &snapshot).unwrap();
+
+        let created =
+            kiapi::board::types::FootprintInstance::decode(creates[0].value.as_slice()).unwrap();
+        assert_eq!(
+            (
+                created.symbol_sheet_name.as_str(),
+                created.symbol_sheet_filename.as_str(),
+                created.symbol_footprint_filters.as_str(),
+            ),
+            ("Power", "power.kicad_sch", "R_* C_*")
+        );
     }
 
     /// The tool default replaces, as the GUI does; deletion stays opt-in.
