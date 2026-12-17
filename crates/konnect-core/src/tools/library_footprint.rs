@@ -80,6 +80,7 @@ pub(crate) fn overrides(
     Ok(kiapi::board::types::FootprintDesignRuleOverrides {
         solder_mask: mask.map(|margin| kiapi::board::types::SolderMaskOverrides {
             solder_mask_margin: Some(konnect_ipc::builders::distance(margin)),
+            expose_copper: false,
         }),
         solder_paste: (paste.is_some() || ratio.is_some()).then(|| {
             kiapi::board::types::SolderPasteOverrides {

@@ -363,6 +363,8 @@ pub struct IpcPadDefinition {
     /// Shapes of a `custom` pad, pad-local and unrotated, as the file stores them.
     pub primitives: Vec<IpcGraphicDefinition>,
     pub overrides: IpcPadOverrides,
+    /// `(property pad_prop_*)`; `None` sends `PFP_NONE`.
+    pub fab_property: Option<crate::gen::kiapi::board::types::PadFabricationProperty>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -448,7 +450,7 @@ pub enum IpcGraphicDefinition {
     },
     /// `fp_poly` — closed outline.
     Poly {
-        points: Vec<(f64, f64)>,
+        points: Vec<IpcPolyNode>,
         layer: String,
         width: f64,
         filled: bool,
@@ -465,6 +467,45 @@ pub enum IpcGraphicDefinition {
         /// Font stroke width in mm.
         stroke_width_mm: f64,
     },
+}
+
+/// One outline node of an `fp_poly` / `gr_poly`: KiCad's `PolyLineNode`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IpcPolyNode {
+    Point((f64, f64)),
+    Arc {
+        start: (f64, f64),
+        mid: (f64, f64),
+        end: (f64, f64),
+    },
+}
+
+impl From<(f64, f64)> for IpcPolyNode {
+    fn from(point: (f64, f64)) -> Self {
+        Self::Point(point)
+    }
+}
+
+impl IpcPolyNode {
+    /// The same node with `transform` applied to every coordinate it carries.
+    pub fn map(self, transform: impl Fn((f64, f64)) -> (f64, f64)) -> Self {
+        match self {
+            Self::Point(point) => Self::Point(transform(point)),
+            Self::Arc { start, mid, end } => Self::Arc {
+                start: transform(start),
+                mid: transform(mid),
+                end: transform(end),
+            },
+        }
+    }
+
+    /// Every coordinate this node carries.
+    pub fn coordinates(&self) -> Vec<(f64, f64)> {
+        match *self {
+            Self::Point(point) => vec![point],
+            Self::Arc { start, mid, end } => vec![start, mid, end],
+        }
+    }
 }
 
 impl IpcGraphicDefinition {

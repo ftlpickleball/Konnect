@@ -2559,7 +2559,7 @@ fn footprint_dimensions(
                 include(end.0, end.1);
             }
             Graphic::Poly { points, .. } => {
-                for point in points {
+                for point in points.iter().flat_map(|node| node.coordinates()) {
                     include(point.0, point.1);
                 }
             }
@@ -3846,7 +3846,7 @@ mod tests {
                     width: 0.1,
                 },
                 konnect_ipc::IpcGraphicDefinition::Poly {
-                    points: vec![(-1.0, 2.0), (1.0, 2.0), (0.0, 2.8)],
+                    points: vec![(-1.0, 2.0).into(), (1.0, 2.0).into(), (0.0, 2.8).into()],
                     layer: "F.Fab".to_string(),
                     width: 0.1,
                     filled: true,

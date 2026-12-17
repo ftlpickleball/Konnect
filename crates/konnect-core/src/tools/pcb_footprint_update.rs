@@ -790,6 +790,10 @@ fn parse_library_properties(root: &konnect_sexp::SexpNode) -> Result<ParsedLibra
         if !names.insert(name.to_string()) {
             bail!("property '{name}' appears more than once in the library footprint");
         }
+        // Board-instance filters; KiCad's exchange keeps the placed footprint's.
+        if name == "ki_fp_filters" {
+            continue;
+        }
 
         // Mandatory and custom properties share one lossless clause validator.
         // The mandatory values keep their existing first-class IPC fields; the
@@ -840,6 +844,7 @@ fn parse_library_property(
     let mut layer = None;
     let mut hidden = None;
     let mut knockout = None;
+    let mut unlocked = None;
     let mut attributes = None;
     let mut identifier = None;
 
@@ -898,6 +903,13 @@ fn parse_library_property(
                 }
                 knockout = Some(property_yes_no(clause, name, "knockout")?);
             }
+            // KiCad's name for "not keep upright", not the inverse of `locked`.
+            "unlocked" => {
+                if unlocked.is_some() {
+                    bail!("property '{name}' contains duplicate 'unlocked' clauses");
+                }
+                unlocked = Some(property_yes_no(clause, name, "unlocked")?);
+            }
             "uuid" | "tstamp" => {
                 if let Some(previous) = identifier {
                     bail!(
@@ -939,6 +951,7 @@ fn parse_library_property(
     attributes.angle = Some(kiapi::common::types::Angle {
         value_degrees: rotation,
     });
+    attributes.keep_upright = !unlocked.unwrap_or(false);
     Ok(Some(kiapi::board::types::Field {
         id: None,
         name: name.to_string(),
@@ -1157,6 +1170,8 @@ fn validate_supported_children(root: &konnect_sexp::SexpNode) -> Result<()> {
             | "clearance"
             | "zone_connect"
             | "zone" => {}
+            // Board-instance data; KiCad's exchange keeps the placed footprint's.
+            "sheetname" | "sheetfile" => {}
             // KiCad 10 writes these two flags into every footprint it saves
             // (all 15,428 official library files carry them, every one at its
             // default). At the default the typed rebuild loses nothing;
@@ -1414,9 +1429,9 @@ fn validate_graphic(graphic: &konnect_sexp::SexpNode, kind: &str) -> Result<()> 
                     .unwrap_or_default()
                     .iter()
                     .skip(1)
-                    .any(|point| point.head() != Some("xy")) =>
+                    .any(|point| !matches!(point.head(), Some("xy" | "arc"))) =>
             {
-                bail!("fp_poly contains a non-xy point");
+                bail!("fp_poly contains a point that is neither xy nor arc");
             }
             _ => {}
         }
@@ -1462,6 +1477,7 @@ fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
                 | "thermal_gap"
                 | "thermal_bridge_angle"
                 | "die_length"
+                | "property"
         ) {
             bail!("pad clause '{tag}' is not supported by typed library refresh");
         }
@@ -1589,16 +1605,10 @@ fn build_updated_instance(
     definition.attributes = library.definition.attributes.clone();
     definition.reference_field = current_definition.reference_field.clone();
     definition.value_field = current_definition.value_field.clone();
+    // KiCad reads mandatory fields from the instance only; the definition
+    // copies are neither reported nor applied, so mirror the board's.
     definition.datasheet_field = current_definition.datasheet_field.clone();
     definition.description_field = current_definition.description_field.clone();
-    fill_missing_field(
-        &mut definition.datasheet_field,
-        library.datasheet.as_deref(),
-    );
-    fill_missing_field(
-        &mut definition.description_field,
-        library.description_field.as_deref(),
-    );
     definition.items.extend(
         library.models.iter().map(|model| {
             konnect_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
@@ -1941,7 +1951,7 @@ pub(crate) fn mirror_graphic(
             width,
             filled,
         } => Graphic::Poly {
-            points: points.iter().copied().map(point).collect(),
+            points: points.iter().map(|node| node.map(point)).collect(),
             layer: flip_layer_name(layer)?,
             width: *width,
             filled: *filled,
@@ -2094,7 +2104,19 @@ fn normalized_items(
                 pad.pad_to_die_length = None;
                 pad.symbol_pin = None;
                 pad.pad_to_die_delay = None;
+                // KiCad packs teardrop params on every pad; disabled ones equal an absent field.
+                if pad.teardrop.as_ref().is_some_and(|teardrop| {
+                    teardrop.mode != kiapi::board::types::PadTeardropMode::PtmEnabled as i32
+                }) {
+                    pad.teardrop = None;
+                }
+                // Zone-fill cache, not library-owned (proto marks it unstable).
+                pad.zone_layer_overrides.clear();
+                pad.parent = None;
                 if let Some(stack) = pad.pad_stack.as_mut() {
+                    if let Some(angle) = stack.angle.as_mut() {
+                        angle.value_degrees = normalized_degrees(angle.value_degrees);
+                    }
                     stack.layers.sort_unstable();
                     if stack.drill.as_ref().is_some_and(|drill| {
                         drill.start_layer == kiapi::board::types::BoardLayer::BlUndefined as i32
@@ -2146,6 +2168,7 @@ fn normalized_items(
                 field.id = None;
                 if let Some(text) = field.text.as_mut() {
                     text.id = None;
+                    text.parent = None;
                 }
                 Ok(field.encode_to_vec())
             } else {
@@ -2168,6 +2191,7 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
                         |mut shape| {
                             shape.id = None;
                             shape.net = None;
+                            shape.parent = None;
                             shape.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
                             if let Some(graphic) = shape.shape.as_mut() {
                                 if let Some(stroke) = graphic
@@ -2216,6 +2240,7 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
                     kiapi::board::types::BoardText::decode(item.value.as_slice()).map(
                         |mut text| {
                             text.id = None;
+                            text.parent = None;
                             text.encode_to_vec()
                         },
                     ),
@@ -2227,6 +2252,16 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
         .collect::<std::result::Result<Vec<_>, _>>()?;
     graphics.sort();
     Ok(graphics)
+}
+
+/// KiCad reports angles folded into [0, 360); round off float noise from the fold.
+fn normalized_degrees(degrees: f64) -> f64 {
+    let folded = (degrees.rem_euclid(360.0) * 1e6).round() / 1e6;
+    if folded >= 360.0 {
+        0.0
+    } else {
+        folded
+    }
 }
 
 fn normalize_polyset(polyset: &mut kiapi::common::types::PolySet) {
@@ -2403,6 +2438,170 @@ mod tests {
         assert_eq!(field_text_value(generator), "SMD_2terminal_chip_molded");
         assert!(!generator.visible);
         assert_eq!(library.models.len(), 1);
+    }
+
+    #[test]
+    fn stock_fiducial_pad_fabrication_property_is_carried() {
+        let source = include_str!("../../tests/fixtures/fiducial_0.5mm_mask1mm_kicad10.kicad_mod");
+        let library = parse_library_footprint("Fiducial:Fiducial_0.5mm_Mask1mm", source)
+            .expect("a stock KiCad 10.0.9 fiducial must parse");
+        assert_eq!(library.pads.len(), 1);
+        let fiducial = kiapi::board::types::PadFabricationProperty::PfpFiducialGlobal;
+        assert_eq!(library.pads[0].fab_property, Some(fiducial));
+
+        let packed = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            &library.library_id,
+            "FID1",
+            "Fiducial",
+            &library.pads,
+            &library.graphics,
+            &Default::default(),
+            10.0,
+            20.0,
+            0.0,
+            "F.Cu",
+        )
+        .unwrap();
+        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let pads = decoded_pads(&built);
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].fab_property, fiducial as i32);
+        let mirrored = mirror_pad(&library.pads[0]).unwrap();
+        assert_eq!(mirrored.fab_property, Some(fiducial));
+    }
+
+    #[test]
+    fn stock_test_point_with_unlocked_properties_parses() {
+        let source = include_str!("../../tests/fixtures/testpoint_pad_d1.0mm_kicad10.kicad_mod");
+        assert!(source.contains("(unlocked yes)"));
+        parse_library_footprint("TestPoint:TestPoint_Pad_D1.0mm", source)
+            .expect("a stock KiCad 10.0.9 test point must parse");
+    }
+
+    /// KiCad 10 writes `(unlocked yes)` for a footprint field that does not
+    /// keep upright; absence means it does (`PCB_TEXT` constructor).
+    #[test]
+    fn property_unlocked_clause_maps_to_keep_upright() {
+        let keep_upright = |source: &str| {
+            parse_library_footprint("Konnect:Socket", source)
+                .unwrap()
+                .properties
+                .iter()
+                .find(|property| property.name == "AssemblyVendor")
+                .and_then(|property| property.text.as_ref())
+                .and_then(|text| text.text.as_ref())
+                .and_then(|text| text.attributes.as_ref())
+                .map(|attributes| attributes.keep_upright)
+                .unwrap()
+        };
+        assert!(keep_upright(KICAD_LIBRARY_FOOTPRINT));
+        let unlocked = KICAD_LIBRARY_FOOTPRINT.replace(
+            "\t\t(at 0.5 0.75 15)\n",
+            "\t\t(at 0.5 0.75 15)\n\t\t(unlocked yes)\n",
+        );
+        assert_ne!(unlocked, KICAD_LIBRARY_FOOTPRINT);
+        assert!(!keep_upright(&unlocked));
+    }
+
+    /// `sheetname` / `sheetfile` are board-instance data; GUI exchange keeps
+    /// the board's, so a library copy carrying them must not refuse.
+    #[test]
+    fn library_sheetname_and_sheetfile_are_ignored() {
+        let stock = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
+        let source = stock.replacen(
+            "\t(attr ",
+            "\t(sheetname \"/IO/\")\n\t(sheetfile \"io.kicad_sch\")\n\t(attr ",
+            1,
+        );
+        assert_ne!(source, stock, "fixture must contain an attr clause");
+        let library = parse_library_footprint("Capacitor_SMD:C_0603_1608Metric", &source)
+            .expect("board-instance sheet data in a library copy must not refuse");
+        assert_eq!(library.pads.len(), 2);
+    }
+
+    /// KiCad's exchange keeps the placed footprint's filters
+    /// (`PCB_EDIT_FRAME::ExchangeFootprint`), so the library's are ignored.
+    #[test]
+    fn library_ki_fp_filters_property_is_ignored() {
+        let stock = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
+        let source = stock.replacen(
+            "\t(attr ",
+            "\t(property ki_fp_filters \"C_*\")\n\t(attr ",
+            1,
+        );
+        assert_ne!(source, stock);
+        let library = parse_library_footprint("Capacitor_SMD:C_0603_1608Metric", &source)
+            .expect("a bare ki_fp_filters property must not refuse");
+        assert!(library
+            .properties
+            .iter()
+            .all(|property| property.name != "ki_fp_filters"));
+    }
+
+    #[test]
+    fn stock_fp_poly_with_arc_nodes_parses() {
+        let stock = include_str!("../../tests/fixtures/honeywell_abpdan_kicad10.kicad_mod");
+        // Its two Cmts.User fp_text_box notes are a separate unsupported child.
+        let mut source = stock.to_string();
+        while let Some(start) = source.find("\t(fp_text_box") {
+            let end = start + source[start..].find("\n\t)\n").unwrap() + "\n\t)\n".len();
+            source.replace_range(start..end, "");
+        }
+        assert_eq!(stock.matches("\t(fp_text_box").count(), 2);
+        let library = parse_library_footprint("Sensor_Pressure:Honeywell_ABPDAN", &source)
+            .expect("a stock KiCad 10.0.9 fp_poly with arc nodes must parse");
+        // First fp_poly in the fixture opens with this arc.
+        let first_arc = konnect_ipc::IpcPolyNode::Arc {
+            start: (0.52, 8.775),
+            mid: (-0.632584, 8.297584),
+            end: (-1.11, 7.145),
+        };
+        let arc_polys = library
+            .graphics
+            .iter()
+            .filter(|graphic| {
+                matches!(graphic, konnect_ipc::IpcGraphicDefinition::Poly { points, .. }
+                    if points.iter().any(|node| matches!(node, konnect_ipc::IpcPolyNode::Arc { .. })))
+            })
+            .count();
+        assert_eq!(arc_polys, 2, "both fixture fp_polys carry arc nodes");
+        assert!(library.graphics.iter().any(|graphic| matches!(
+            graphic,
+            konnect_ipc::IpcGraphicDefinition::Poly { points, .. } if points[0] == first_arc
+        )));
+
+        let packed = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            &library.library_id,
+            "U1",
+            "ABPDAN",
+            &library.pads,
+            &library.graphics,
+            &Default::default(),
+            0.0,
+            0.0,
+            0.0,
+            "F.Cu",
+        )
+        .unwrap();
+        let built = kiapi::board::types::FootprintInstance::decode(packed.value.as_slice()).unwrap();
+        let arc_nodes = built
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| item.type_url.ends_with("kiapi.board.types.BoardGraphicShape"))
+            .map(|item| kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).unwrap())
+            .filter_map(|shape| match shape.shape?.geometry? {
+                kiapi::common::types::graphic_shape::Geometry::Polygon(set) => Some(set),
+                _ => None,
+            })
+            .flat_map(|set| set.polygons)
+            .flat_map(|polygon| polygon.outline.map(|outline| outline.nodes).unwrap_or_default())
+            .filter(|node| {
+                matches!(node.geometry, Some(kiapi::common::types::poly_line_node::Geometry::Arc(_)))
+            })
+            .count();
+        assert!(arc_nodes > 0, "arc nodes must reach the IPC polygon");
     }
 
     #[test]
@@ -2644,6 +2843,7 @@ mod tests {
             symbol_sheet_filename: "keyboard.kicad_sch".to_string(),
             symbol_footprint_filters: "Test:*".to_string(),
             parent: None,
+            ..Default::default()
         }
     }
 
@@ -2865,6 +3065,33 @@ mod tests {
         assert!(prepared.changed_domains.contains(&ChangedDomain::Models));
     }
 
+    /// KiCad 10 never reports a definition's mandatory fields and ignores
+    /// them on write (`FOOTPRINT::Serialize` TODO), so the update must not
+    /// invent them: doing so plans a metadata change that never converges.
+    #[test]
+    fn definition_mandatory_fields_are_not_filled_from_the_library() {
+        let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+        let definition = current.definition.as_mut().unwrap();
+        definition.datasheet_field = None;
+        definition.description_field = None;
+        let library = parse_library_footprint("Test:Socket", LIBRARY_FOOTPRINT).unwrap();
+        assert!(library.datasheet.is_some());
+
+        let prepared = build_updated_instance(
+            &current,
+            &library,
+            &BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let updated =
+            kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap();
+        let definition = updated.definition.as_ref().unwrap();
+        assert_eq!(definition.datasheet_field, None);
+        assert_eq!(definition.description_field, None);
+        assert_eq!(field_text(&updated.datasheet_field), "placed-datasheet");
+    }
+
     /// Update mode keeps every placed field verbatim, library-named or not,
     /// and adds the library fields the board lacks.
     #[test]
@@ -2949,13 +3176,13 @@ mod tests {
     fn parser_names_unrepresentable_or_ambiguous_custom_properties() {
         let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
             "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(at",
-            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(unlocked yes)\n\t\t(at",
+            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(locked yes)\n\t\t(at",
         );
         assert_ne!(unsupported, KICAD_LIBRARY_FOOTPRINT);
         let error = parse_library_footprint("Test:Socket", &unsupported).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("AssemblyVendor"), "{message}");
-        assert!(message.contains("unlocked"), "{message}");
+        assert!(message.contains("clause 'locked'"), "{message}");
 
         let duplicate = KICAD_LIBRARY_FOOTPRINT.replace(
             "\"KiLib_Generator\" \"konnect_test_generator\"",
@@ -2980,7 +3207,7 @@ mod tests {
             let authored = format!("\t(property \"{name}\" \"{value}\"\n\t\t(at");
             let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
                 &authored,
-                &format!("\t(property \"{name}\" \"{value}\"\n\t\t(unlocked yes)\n\t\t(at"),
+                &format!("\t(property \"{name}\" \"{value}\"\n\t\t(locked yes)\n\t\t(at"),
             );
             assert_ne!(unsupported, KICAD_LIBRARY_FOOTPRINT);
             match parse_library_footprint("Test:Socket", &unsupported) {
@@ -2988,7 +3215,7 @@ mod tests {
                 Err(error) => {
                     let message = error.to_string();
                     assert!(message.contains(name), "{message}");
-                    assert!(message.contains("unlocked"), "{message}");
+                    assert!(message.contains("clause 'locked'"), "{message}");
                 }
             }
 
@@ -3375,13 +3602,21 @@ mod tests {
         let error = parse_library_footprint("Test:Socket", &dashed).unwrap_err();
         assert!(error.to_string().contains("stroke type"), "{error:#}");
 
-        // The IPC pad message has no fabrication property.
-        let fab_property = LIBRARY_FOOTPRINT.replace(
+        // Pad teardrop settings are not carried by the typed rebuild.
+        let teardrops = LIBRARY_FOOTPRINT.replace(
             "(roundrect_rratio 0.2))",
-            "(roundrect_rratio 0.2) (property pad_prop_heatsink))",
+            "(roundrect_rratio 0.2) (teardrops (best_length_ratio 0.5)))",
         );
-        let error = parse_library_footprint("Test:Socket", &fab_property).unwrap_err();
-        assert!(error.to_string().contains("property"), "{error:#}");
+        assert_ne!(teardrops, LIBRARY_FOOTPRINT);
+        let error = parse_library_footprint("Test:Socket", &teardrops).unwrap_err();
+        assert!(error.to_string().contains("teardrops"), "{error:#}");
+
+        let unknown_fab = LIBRARY_FOOTPRINT.replace(
+            "(roundrect_rratio 0.2))",
+            "(roundrect_rratio 0.2) (property pad_prop_unknown))",
+        );
+        let error = parse_library_footprint("Test:Socket", &unknown_fab).unwrap_err();
+        assert!(error.to_string().contains("pad_prop_unknown"), "{error:#}");
     }
 
     #[test]
@@ -3492,8 +3727,21 @@ mod tests {
                 pad.pad_to_die_length = Some(kiapi::common::types::Distance { value_nm: 0 });
                 pad.symbol_pin = Some(kiapi::board::types::SymbolPinInfo::default());
                 pad.pad_to_die_delay = Some(kiapi::common::types::Time { value_as: 0 });
+                // KiCad 10.0.7+ always packs teardrop params and zone-layer overrides.
+                pad.teardrop = Some(kicad_default_pad_teardrop());
+                pad.zone_layer_overrides = vec![kiapi::board::types::ZoneLayerOverrideEntry {
+                    layer: kiapi::board::types::BoardLayer::BlFCu as i32,
+                    r#override: kiapi::board::types::ZoneLayerOverride::ZloNone as i32,
+                }];
+                pad.parent = Some(kiapi::common::types::Kiid {
+                    value: "kicad-footprint".to_string(),
+                });
                 let stack = pad.pad_stack.as_mut().unwrap();
                 stack.layers.reverse();
+                // KiCad reports the same angle folded into [0, 360).
+                if let Some(angle) = stack.angle.as_mut() {
+                    angle.value_degrees -= 360.0;
+                }
                 if stack.drill.is_none() {
                     stack.drill = Some(kiapi::board::types::DrillProperties {
                         start_layer: kiapi::board::types::BoardLayer::BlUndefined as i32,
@@ -3523,6 +3771,9 @@ mod tests {
                     value: "kicad-graphic".to_string(),
                 });
                 graphic.net = Some(kiapi::board::types::Net::default());
+                graphic.parent = Some(kiapi::common::types::Kiid {
+                    value: "kicad-footprint".to_string(),
+                });
                 graphic
                     .shape
                     .as_mut()
@@ -3575,6 +3826,34 @@ mod tests {
         assert!(changed_domains(&roundtripped, &prepared)
             .unwrap()
             .is_empty());
+
+        // Enabled teardrops are board state a library refresh resets, so they differ.
+        for item in &mut roundtripped.definition.as_mut().unwrap().items {
+            if item.type_url.ends_with("kiapi.board.types.Pad") {
+                let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap();
+                pad.teardrop.as_mut().unwrap().mode =
+                    kiapi::board::types::PadTeardropMode::PtmEnabled as i32;
+                *item = builders::pack_any(&pad, "kiapi.board.types.Pad");
+            }
+        }
+        assert!(changed_domains(&roundtripped, &prepared)
+            .unwrap()
+            .contains(&ChangedDomain::Pads));
+    }
+
+    /// `TEARDROP_PARAMETERS()` defaults as `PackTeardropSettings` reports them.
+    fn kicad_default_pad_teardrop() -> kiapi::board::types::PadTeardropSettings {
+        kiapi::board::types::PadTeardropSettings {
+            mode: kiapi::board::types::PadTeardropMode::PtmDisabled as i32,
+            curved_edges: false,
+            allow_multiple_track_segments: true,
+            prefer_zone_connection: true,
+            max_length: Some(builders::distance(1.0)),
+            max_width: Some(builders::distance(2.0)),
+            best_length_ratio: 0.5,
+            best_width_ratio: 1.0,
+            max_track_width_ratio: 0.9,
+        }
     }
 
     fn plan_item(reference: &str, library_id: Option<&str>, kiid: &str) -> prost_types::Any {
@@ -3625,7 +3904,7 @@ mod tests {
         let (temp, board, items) = plan_fixture();
         let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
             "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(at",
-            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(unlocked yes)\n\t\t(at",
+            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(locked yes)\n\t\t(at",
         );
         std::fs::write(
             temp.path().join("Test.pretty/Socket.kicad_mod"),
@@ -3647,7 +3926,7 @@ mod tests {
         assert!(plan.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "unsupported_library_footprint"
                 && diagnostic.message.contains("AssemblyVendor")
-                && diagnostic.message.contains("unlocked")
+                && diagnostic.message.contains("clause 'locked'")
         }));
     }
 

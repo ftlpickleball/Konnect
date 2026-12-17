@@ -1624,7 +1624,7 @@ fn footprint_with_a_pad_and_a_line(pad_uuid: &str, line_uuid: &str) -> prost_typ
             ..Default::default()
         }],
         &[konnect_ipc::IpcGraphicDefinition::Poly {
-            points: vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)],
+            points: vec![(-1.0, -1.0).into(), (1.0, -1.0).into(), (1.0, 1.0).into()],
             layer: "F.SilkS".to_string(),
             width: 0.12,
             filled: false,
