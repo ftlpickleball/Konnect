@@ -193,6 +193,7 @@ pub fn tools() -> Vec<ToolDef> {
              BOM-excluded symbols sync like any other; only `on_board no` skips one. \
              A changed footprint is replaced at the same pose and side unless \
              `replace_footprints` is false; `delete_unmatched` removes footprints whose symbol is gone. \
+             A locked footprint is a conflict for either unless `override_locks` is true. \
              A symbol with no footprint assigned is reported under `unassigned_footprints` \
              and the sync proceeds for every other component. A library footprint that \
              cannot be placed, or a connected pad its footprint does not have, makes the dry \
@@ -208,7 +209,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
                     "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
                     "replace_footprints": { "type": "boolean", "description": "Replace footprints whose library ID differs from the schematic", "default": true },
-                    "delete_unmatched": { "type": "boolean", "description": "Delete footprints whose schematic symbol no longer exists; board-only footprints are kept", "default": false }
+                    "delete_unmatched": { "type": "boolean", "description": "Delete footprints whose schematic symbol no longer exists; board-only footprints are kept", "default": false },
+                    "override_locks": { "type": "boolean", "description": "Replace or delete locked footprints", "default": false }
                 },
                 "required": ["schematic", "board"]
             }),
