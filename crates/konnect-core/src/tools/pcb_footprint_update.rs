@@ -1551,12 +1551,16 @@ fn build_updated_instance(
     }
 
     let mut old_nets = BTreeMap::<String, kiapi::board::types::Net>::new();
+    let mut old_pins = BTreeMap::<String, kiapi::board::types::SymbolPinInfo>::new();
     for item in &current_definition.items {
         if !item.type_url.ends_with("kiapi.board.types.Pad") {
             continue;
         }
         let pad = kiapi::board::types::Pad::decode(item.value.as_slice())
             .context("board footprint contains an invalid pad")?;
+        if let Some(pin) = pad.symbol_pin.clone() {
+            old_pins.entry(pad.number.clone()).or_insert(pin);
+        }
         let Some(net) = pad.net.filter(|net| !net.name.is_empty()) else {
             continue;
         };
@@ -1670,6 +1674,7 @@ fn build_updated_instance(
                         .map(|value| kiapi::board::types::NetCode { value }),
                     name: old.name.clone(),
                 });
+            pad.symbol_pin = old_pins.get(&pad.number).cloned();
             *item = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
         } else if is_back && item.type_url.ends_with("kiapi.board.types.BoardText") {
             let mut text = kiapi::board::types::BoardText::decode(item.value.as_slice())?;
@@ -3093,6 +3098,37 @@ mod tests {
         assert!(prepared.changed_domains.contains(&ChangedDomain::Graphics));
         assert!(prepared.changed_domains.contains(&ChangedDomain::Metadata));
         assert!(prepared.changed_domains.contains(&ChangedDomain::Models));
+    }
+
+    /// KiCad's exchange keeps pad pin function and type (`ExchangeFootprint`).
+    #[test]
+    fn library_update_keeps_pad_pin_type() {
+        let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+        let pin = kiapi::board::types::SymbolPinInfo {
+            name: "IN".to_string(),
+            r#type: kiapi::common::types::ElectricalPinType::EptPassive as i32,
+            no_connect: false,
+        };
+        for item in &mut current.definition.as_mut().unwrap().items {
+            let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap();
+            pad.symbol_pin = Some(pin.clone());
+            *item = builders::pack_any(&pad, "kiapi.board.types.Pad");
+        }
+        let library = parse_library_footprint("Test:Socket", LIBRARY_FOOTPRINT).unwrap();
+        let prepared = build_updated_instance(
+            &current,
+            &library,
+            &BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let updated =
+            kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap();
+        let pad_one = decoded_pads(&updated)
+            .into_iter()
+            .find(|pad| pad.number == "1")
+            .unwrap();
+        assert_eq!(pad_one.symbol_pin, Some(pin));
     }
 
     /// KiCad 10 never reports a definition's mandatory fields and ignores
