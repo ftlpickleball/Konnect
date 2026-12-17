@@ -745,7 +745,7 @@ pub(crate) mod tests {
     #[test]
     fn mm_to_nm_rounds_float_noise() {
         assert_eq!(mm_to_nm(1.025), 1_025_000);
-        assert_eq!(mm_to_nm(-0.25 * (180f64.to_radians().cos())), 250_000);
+        assert_eq!(mm_to_nm(-1.025), -1_025_000);
     }
 
     /// `layer_name` is the exact inverse of `layer_from_name` over every
