@@ -559,14 +559,25 @@ pub fn board_circle(
     r_mm: f64,
     filled: bool,
 ) -> kiapi::board::types::BoardGraphicShape {
+    board_circle_through(layer, width_mm, (cx, cy), (cx + r_mm, cy), filled)
+}
+
+/// Build a circle from its center and an explicit circumference point; KiCad
+/// stores and compares that point, so footprint children must keep it.
+pub fn board_circle_through(
+    layer: &str,
+    width_mm: f64,
+    center: (f64, f64),
+    end: (f64, f64),
+    filled: bool,
+) -> kiapi::board::types::BoardGraphicShape {
     board_shape(
         layer,
         attrs(width_mm, filled),
         kiapi::common::types::graphic_shape::Geometry::Circle(
             kiapi::common::types::GraphicCircleAttributes {
-                center: Some(vec2(cx, cy)),
-                // Point on the circumference -- KiCAD stores this rather than a radius scalar.
-                radius_point: Some(vec2(cx + r_mm, cy)),
+                center: Some(vec2(center.0, center.1)),
+                radius_point: Some(vec2(end.0, end.1)),
             },
         ),
     )
