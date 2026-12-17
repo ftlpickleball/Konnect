@@ -100,8 +100,10 @@ Follow this sequence for a clean PCB workflow:
    first, because an open schematic editor's unsaved edits are not included (the
    response names open sheets under `warnings`). The target board must be open in
    KiCad. BOM-excluded symbols sync like any other; only "Exclude from board" skips one.
-   A changed footprint is replaced at the same pose (`replace_footprints`, default
-   true; front side only); `delete_unmatched: true` removes footprints whose symbol
+   Every symbol field (Datasheet, Description, user fields such as `LCSC`) is
+   copied to its footprint; footprint-only fields stay.
+   A changed footprint is replaced at the same pose and side (`replace_footprints`,
+   default true); `delete_unmatched: true` removes footprints whose symbol
    is gone and keeps board-only ones. A conflict is
    non-mutating; resolve it and rerun the dry run. A diagnostic about a library
    footprint names that footprint and every part that needs it: when the footprint

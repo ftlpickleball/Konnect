@@ -187,9 +187,11 @@ pub fn tools() -> Vec<ToolDef> {
             "Plan or atomically apply saved schematic hierarchy changes to the live KiCad PCB. \
              Defaults to a non-mutating dry run; apply requires its exact plan revision. \
              Preserves placement, routing, board-only footprints, and footprint artwork. \
+             Copies every symbol field (Datasheet, Description, user fields) to the footprint; \
+             footprint-only fields are kept. \
              Reads the saved files; an open schematic editor is reported under `warnings`. \
              BOM-excluded symbols sync like any other; only `on_board no` skips one. \
-             A changed footprint is replaced at the same pose (front side only) unless \
+             A changed footprint is replaced at the same pose and side unless \
              `replace_footprints` is false; `delete_unmatched` removes footprints whose symbol is gone. \
              A symbol with no footprint assigned is reported under `unassigned_footprints` \
              and the sync proceeds for every other component. A library footprint that \

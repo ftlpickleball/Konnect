@@ -85,6 +85,9 @@ struct DesignComponent {
     symbol_path: String,
     dnp: bool,
     pad_nets: BTreeMap<String, String>,
+    /// Every symbol field F8 copies to the footprint: Datasheet, Description and
+    /// user fields. Reference, Value, Footprint and Component Class are excluded.
+    fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -118,6 +121,8 @@ struct BoardFootprint {
     locked: bool,
     dnp: bool,
     not_in_schematic: bool,
+    /// Datasheet, Description and user fields by name, as the DRC parity check reads them.
+    fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +181,7 @@ enum PlannedChange {
         symbol_path: String,
         dnp: bool,
         pad_nets: BTreeMap<String, String>,
+        fields: BTreeMap<String, String>,
         position: Point,
     },
     Update {
@@ -185,6 +191,8 @@ enum PlannedChange {
         symbol_path: String,
         dnp: bool,
         pad_nets: BTreeMap<String, String>,
+        /// Only the fields whose board text differs from the schematic.
+        fields: BTreeMap<String, String>,
         preserve: PreservedBoardState,
     },
     /// The schematic names a different library footprint: delete the board
@@ -198,6 +206,7 @@ enum PlannedChange {
         symbol_path: String,
         dnp: bool,
         pad_nets: BTreeMap<String, String>,
+        fields: BTreeMap<String, String>,
         preserve: PreservedBoardState,
     },
     /// A footprint whose schematic symbol no longer exists.
@@ -842,6 +851,7 @@ fn plan_sync_with(
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
                 pad_nets: component.pad_nets.clone(),
+                fields: component.fields.clone(),
                 position,
             });
             counts.added.planned += 1;
@@ -881,18 +891,6 @@ fn plan_sync_with(
                 ));
                 continue;
             }
-            if footprint.layer != "F.Cu" {
-                diagnostics.push(conflict(
-                    "footprint_replace_back_side",
-                    format!(
-                        "{} is on {}; replacing it with {} is front-side only. Flip it to F.Cu, \
-                         sync, and flip it back",
-                        component.reference, footprint.layer, component.footprint_id
-                    ),
-                    Some(&component.reference),
-                ));
-                continue;
-            }
             let changed_pads = pad_net_changes(component, footprint, board, &mut diagnostics);
             changes.push(PlannedChange::Replace {
                 old_kiid: footprint.kiid.clone(),
@@ -903,6 +901,7 @@ fn plan_sync_with(
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
                 pad_nets: component.pad_nets.clone(),
+                fields: component.fields.clone(),
                 preserve: PreservedBoardState {
                     position: footprint.position,
                     rotation: footprint.rotation,
@@ -928,12 +927,14 @@ fn plan_sync_with(
         }
 
         let changed_pads = pad_net_changes(component, footprint, board, &mut diagnostics);
+        let changed_fields = changed_symbol_fields(&component.fields, &footprint.fields);
 
         let needs_update = footprint.reference != component.reference
             || footprint.value != component.value
             || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
             || footprint.dnp != component.dnp
-            || changed_pads > 0;
+            || changed_pads > 0
+            || !changed_fields.is_empty();
         if needs_update {
             changes.push(PlannedChange::Update {
                 kiid: footprint.kiid.clone(),
@@ -942,6 +943,7 @@ fn plan_sync_with(
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
                 pad_nets: component.pad_nets.clone(),
+                fields: changed_fields,
                 preserve: PreservedBoardState {
                     position: footprint.position,
                     rotation: footprint.rotation,
@@ -1197,6 +1199,12 @@ fn plan_revision(netlist_source: &str, board: &BoardState) -> String {
             hasher.update(pad.as_bytes());
             hasher.update(net.as_bytes());
         }
+        for (name, text) in &footprint.fields {
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
     }
     for (net, count) in &board.routed_nets {
         hasher.update(net.as_bytes());
@@ -1287,6 +1295,7 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             symbol_path,
             dnp,
             pad_nets: BTreeMap::new(),
+            fields: symbol_fields(component_node),
         });
     }
 
@@ -1327,6 +1336,41 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
     })
 }
 
+/// The fields GUI F8 copies (`BOARD_NETLIST_UPDATER::updateFootprintParameters`).
+fn symbol_fields(component: &SexpNode) -> BTreeMap<String, String> {
+    const NOT_COPIED: [&str; 4] = ["Reference", "Value", "Footprint", "Component Class"];
+    let Some(fields) = component.find("fields") else {
+        return BTreeMap::new();
+    };
+    fields
+        .find_all("field")
+        .into_iter()
+        .filter_map(|field| {
+            let name = field.find_str("name")?;
+            let value = field.get(2).and_then(SexpNode::as_str).unwrap_or("");
+            (!NOT_COPIED.contains(&name)).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Schematic fields whose board text differs. A blank or `~` Datasheet equals
+/// another blank one, as DRC's schematic parity reads them.
+fn changed_symbol_fields(
+    schematic: &BTreeMap<String, String>,
+    board: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let blank = |text: &str| text.is_empty() || text == "~";
+    schematic
+        .iter()
+        .filter(|(name, value)| match board.get(*name) {
+            Some(text) if text == *value => false,
+            Some(text) => !(name.as_str() == "Datasheet" && blank(text) && blank(value)),
+            None => true,
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
 fn required_value(node: &SexpNode, tag: &str) -> Result<String> {
     node.find_str(tag)
         .map(str::to_owned)
@@ -1348,6 +1392,7 @@ fn update_footprint_item(
         symbol_path,
         dnp,
         pad_nets,
+        fields,
         ..
     } = change
     else {
@@ -1366,6 +1411,7 @@ fn update_footprint_item(
         symbol_path,
         *dnp,
         pad_nets,
+        fields,
         net_codes,
     )?;
 
@@ -1383,9 +1429,27 @@ fn apply_footprint_fields(
     symbol_path: &str,
     dnp: bool,
     pad_nets: &BTreeMap<String, String>,
+    fields: &BTreeMap<String, String>,
     net_codes: &BTreeMap<String, i32>,
 ) -> Result<()> {
     use konnect_ipc::gen::kiapi;
+
+    let new_field = new_symbol_field(footprint);
+    for (name, text) in fields {
+        match name.as_str() {
+            "Datasheet" => set_or_add_field(&mut footprint.datasheet_field, &new_field, name, text),
+            "Description" => {
+                set_or_add_field(&mut footprint.description_field, &new_field, name, text)
+            }
+            _ => {
+                let definition = footprint
+                    .definition
+                    .as_mut()
+                    .context("board footprint has no library definition")?;
+                set_or_add_user_field(&mut definition.items, &new_field, name, text)?;
+            }
+        }
+    }
 
     set_field_text(&mut footprint.reference_field, "Reference", reference);
     set_field_text(&mut footprint.value_field, "Value", value);
@@ -1655,6 +1719,93 @@ fn verify_board_matches_what_was_sent(
         );
     }
     Ok(suspicious)
+}
+
+/// A field F8 adds: hidden, on the footprint's Fab layer, at its origin and
+/// orientation (`updateFootprintParameters`).
+fn new_symbol_field(
+    footprint: &konnect_ipc::gen::kiapi::board::types::FootprintInstance,
+) -> konnect_ipc::gen::kiapi::board::types::Field {
+    use konnect_ipc::gen::kiapi;
+
+    let is_back = footprint.layer == kiapi::board::types::BoardLayer::BlBCu as i32;
+    kiapi::board::types::Field {
+        id: None,
+        name: String::new(),
+        text: Some(kiapi::board::types::BoardText {
+            id: None,
+            text: Some(kiapi::common::types::Text {
+                position: footprint.position.clone(),
+                attributes: Some(kiapi::common::types::TextAttributes {
+                    size: Some(konnect_ipc::builders::vec2(1.0, 1.0)),
+                    stroke_width: Some(kiapi::common::types::Distance { value_nm: 150_000 }),
+                    angle: footprint.orientation.clone(),
+                    mirrored: is_back,
+                    ..Default::default()
+                }),
+                text: String::new(),
+                hyperlink: String::new(),
+            }),
+            layer: if is_back {
+                kiapi::board::types::BoardLayer::BlBFab
+            } else {
+                kiapi::board::types::BoardLayer::BlFFab
+            } as i32,
+            knockout: false,
+            locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+            parent: None,
+        }),
+        visible: false,
+    }
+}
+
+/// Rewrite the text of a mandatory field, or create it the way F8 does.
+fn set_or_add_field(
+    field: &mut Option<konnect_ipc::gen::kiapi::board::types::Field>,
+    template: &konnect_ipc::gen::kiapi::board::types::Field,
+    name: &str,
+    text: &str,
+) {
+    if field
+        .as_ref()
+        .and_then(|field| field.text.as_ref())
+        .is_none()
+    {
+        *field = Some(template.clone());
+    }
+    set_field_text(field, name, text);
+}
+
+/// Rewrite the text of the user field called `name`, or append it.
+fn set_or_add_user_field(
+    items: &mut Vec<prost_types::Any>,
+    template: &konnect_ipc::gen::kiapi::board::types::Field,
+    name: &str,
+    text: &str,
+) -> Result<()> {
+    use konnect_ipc::gen::kiapi;
+    const FIELD: &str = "kiapi.board.types.Field";
+
+    for item in items.iter_mut() {
+        if !konnect_ipc::builders::any_is(item, FIELD) {
+            continue;
+        }
+        let field = kiapi::board::types::Field::decode(item.value.as_slice())
+            .with_context(|| format!("footprint field '{name}' cannot be read"))?;
+        if field.name == name {
+            let mut field = Some(field);
+            set_field_text(&mut field, name, text);
+            *item = konnect_ipc::builders::pack_any(&field.expect("set above"), FIELD);
+            return Ok(());
+        }
+    }
+    let mut field = Some(template.clone());
+    set_field_text(&mut field, name, text);
+    items.push(konnect_ipc::builders::pack_any(
+        &field.expect("set above"),
+        FIELD,
+    ));
+    Ok(())
 }
 
 fn set_field_text(
@@ -2014,7 +2165,35 @@ fn board_footprint_from_instance(
             .as_ref()
             .map(|attributes| attributes.not_in_schematic)
             .unwrap_or(false),
+        fields: board_fields(footprint, definition)?,
     })
+}
+
+/// Datasheet, Description and user fields; KiCad sends user fields only as
+/// `Field` items in `definition.items`.
+fn board_fields(
+    footprint: &konnect_ipc::gen::kiapi::board::types::FootprintInstance,
+    definition: &konnect_ipc::gen::kiapi::board::types::Footprint,
+) -> Result<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::from([
+        (
+            "Datasheet".to_string(),
+            field_text(&footprint.datasheet_field),
+        ),
+        (
+            "Description".to_string(),
+            field_text(&footprint.description_field),
+        ),
+    ]);
+    for item in &definition.items {
+        if !konnect_ipc::builders::any_is(item, "kiapi.board.types.Field") {
+            continue;
+        }
+        let field = konnect_ipc::gen::kiapi::board::types::Field::decode(item.value.as_slice())
+            .context("KiCad returned a footprint field Konnect cannot read")?;
+        fields.insert(field.name.clone(), field_text(&Some(field)));
+    }
+    Ok(fields)
 }
 
 fn field_text(field: &Option<konnect_ipc::gen::kiapi::board::types::Field>) -> String {
@@ -2401,67 +2580,96 @@ fn build_added_footprint(
     part: &PreparedFootprint,
     net_codes: &BTreeMap<String, i32>,
 ) -> Result<prost_types::Any> {
-    let (reference, value, footprint_id, symbol_path, dnp, pad_nets, position, rotation, locked) =
-        match change {
-            PlannedChange::Add {
-                reference,
-                value,
-                footprint_id,
-                symbol_path,
-                dnp,
-                pad_nets,
-                position,
-            } => (
-                reference,
-                value,
-                footprint_id,
-                symbol_path,
-                dnp,
-                pad_nets,
-                *position,
-                0.0,
-                false,
-            ),
-            // `plan_sync_with` refuses back-side replacements, so the pose is
-            // always front-side here.
-            PlannedChange::Replace {
-                reference,
-                value,
-                footprint_id,
-                symbol_path,
-                dnp,
-                pad_nets,
-                preserve,
-                ..
-            } => (
-                reference,
-                value,
-                footprint_id,
-                symbol_path,
-                dnp,
-                pad_nets,
-                preserve.position,
-                preserve.rotation,
-                preserve.locked,
-            ),
-            _ => bail!("only an addition or replacement builds a new footprint"),
-        };
+    let (reference, value, footprint_id, symbol_path, dnp, pad_nets, fields) = match change {
+        PlannedChange::Add {
+            reference,
+            value,
+            footprint_id,
+            symbol_path,
+            dnp,
+            pad_nets,
+            fields,
+            ..
+        }
+        | PlannedChange::Replace {
+            reference,
+            value,
+            footprint_id,
+            symbol_path,
+            dnp,
+            pad_nets,
+            fields,
+            ..
+        } => (
+            reference,
+            value,
+            footprint_id,
+            symbol_path,
+            dnp,
+            pad_nets,
+            fields,
+        ),
+        _ => bail!("only an addition or replacement builds a new footprint"),
+    };
+    let (position, rotation, locked, layer) = match change {
+        PlannedChange::Add { position, .. } => (*position, 0.0, false, "F.Cu"),
+        PlannedChange::Replace { preserve, .. } => (
+            preserve.position,
+            preserve.rotation,
+            preserve.locked,
+            preserve.layer.as_str(),
+        ),
+        _ => unreachable!("matched above"),
+    };
+    let is_back = match layer {
+        "F.Cu" => false,
+        "B.Cu" => true,
+        other => bail!("{reference} is on {other}; a footprint can only sit on F.Cu or B.Cu"),
+    };
+    // A back-side replacement is the library footprint flipped top-to-bottom,
+    // as `ExchangeFootprint` flips it, then posed like the old one.
+    let (pads, graphics, placement) = if is_back {
+        let mirror_text = |at: Option<(f64, f64, f64)>| at.map(|(x, y, a)| (x, -y, 180.0 - a));
+        (
+            part.pads
+                .iter()
+                .map(super::pcb_footprint_update::mirror_pad)
+                .collect::<Result<Vec<_>>>()?,
+            part.graphics
+                .iter()
+                .map(super::pcb_footprint_update::mirror_graphic)
+                .collect::<Result<Vec<_>>>()?,
+            konnect_ipc::IpcFieldPlacement {
+                reference_at: mirror_text(part.fields.reference_at),
+                value_at: mirror_text(part.fields.value_at),
+            },
+        )
+    } else {
+        (
+            part.pads.clone(),
+            part.graphics.clone(),
+            part.fields.clone(),
+        )
+    };
     let item = konnect_ipc::KiCadIpcClient::build_footprint_item(
         footprint_id,
         reference,
         value,
-        &part.pads,
-        &part.graphics,
-        &part.fields,
+        &pads,
+        &graphics,
+        &placement,
         position.x,
         position.y,
         rotation,
-        "F.Cu",
+        layer,
     )?;
     let mut footprint =
         konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice())?;
     if locked {
         footprint.locked = konnect_ipc::gen::kiapi::common::types::LockedState::LsLocked as i32;
+    }
+    if is_back {
+        mirror_back_side_text(&mut footprint)?;
     }
     apply_library_data(&mut footprint, part)?;
     apply_footprint_fields(
@@ -2471,12 +2679,54 @@ fn build_added_footprint(
         symbol_path,
         *dnp,
         pad_nets,
+        fields,
         net_codes,
     )?;
     Ok(konnect_ipc::builders::pack_any(
         &footprint,
         "kiapi.board.types.FootprintInstance",
     ))
+}
+
+/// Mirror side-specific text and the reference and value fields of a footprint
+/// built on B.Cu; KiCad reads back-side text as mirrored.
+fn mirror_back_side_text(
+    footprint: &mut konnect_ipc::gen::kiapi::board::types::FootprintInstance,
+) -> Result<()> {
+    use konnect_ipc::gen::kiapi;
+    const TEXT: &str = "kiapi.board.types.BoardText";
+
+    let mirror = |field: &mut Option<kiapi::board::types::Field>| {
+        if let Some(attributes) = field
+            .as_mut()
+            .and_then(|field| field.text.as_mut())
+            .and_then(|text| text.text.as_mut())
+            .and_then(|text| text.attributes.as_mut())
+        {
+            attributes.mirrored = true;
+        }
+    };
+    mirror(&mut footprint.reference_field);
+    mirror(&mut footprint.value_field);
+    let definition = footprint
+        .definition
+        .as_mut()
+        .context("built footprint has no definition")?;
+    mirror(&mut definition.reference_field);
+    mirror(&mut definition.value_field);
+    for item in &mut definition.items {
+        if !konnect_ipc::builders::any_is(item, TEXT) {
+            continue;
+        }
+        let mut text = kiapi::board::types::BoardText::decode(item.value.as_slice())?;
+        if super::pcb_footprint_update::is_side_specific_layer(text.layer) {
+            if let Some(attributes) = text.text.as_mut().and_then(|text| text.attributes.as_mut()) {
+                attributes.mirrored = true;
+            }
+        }
+        *item = konnect_ipc::builders::pack_any(&text, TEXT);
+    }
+    Ok(())
 }
 
 fn build_mutation_items(
@@ -2943,6 +3193,237 @@ mod tests {
         assert!(!component.dnp);
     }
 
+    /// `ONE_RESISTOR` with the `(fields …)` block `kicad-cli` writes per comp.
+    const ONE_RESISTOR_WITH_FIELDS: &str = r#"
+(export
+  (components
+    (comp
+      (ref "R1")
+      (value "10k")
+      (footprint "Resistor_SMD:R_0603_1608Metric")
+      (fields
+        (field (name "Footprint") "Resistor_SMD:R_0603_1608Metric")
+        (field (name "Datasheet"))
+        (field (name "Description") "Thick film")
+        (field (name "LCSC") "C25804")
+        (field (name "Component Class") "power"))
+      (sheetpath (names "/Power/") (tstamps "/sheet-uuid/"))
+      (tstamps "symbol-uuid")))
+  (nets
+    (net (code "1") (name "GND") (class "Default")
+      (node (ref "R1") (pin "1") (pintype "passive")))))
+"#;
+
+    fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// F8 copies every symbol field but Reference, Value, Footprint and
+    /// Component Class; an empty field still counts.
+    #[test]
+    fn every_symbol_field_f8_copies_reaches_the_design() {
+        let design = parse_exported_netlist(ONE_RESISTOR_WITH_FIELDS).unwrap();
+
+        assert_eq!(
+            design.components[0].fields,
+            fields(&[
+                ("Datasheet", ""),
+                ("Description", "Thick film"),
+                ("LCSC", "C25804"),
+            ])
+        );
+    }
+
+    /// A symbol field the footprint lacks or holds stale text for is an
+    /// update even when nothing else changed; board-only fields are kept.
+    #[test]
+    fn a_field_only_change_plans_an_update_of_just_that_field() {
+        let mut component = resistor("R1", "/sheet/existing");
+        component.fields = fields(&[("Datasheet", ""), ("LCSC", "C25804"), ("MPN", "RC0603")]);
+        let design = ExportedDesign {
+            components: vec![component],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        };
+        let mut footprint = board_resistor("R1", Some("/sheet/existing"));
+        footprint.fields = fields(&[("Datasheet", "~"), ("MPN", "RC0603"), ("Board", "kept")]);
+
+        let plan = plan_sync("netlist", &design, &board_with(vec![footprint.clone()]));
+
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        let [PlannedChange::Update {
+            fields: changed, ..
+        }] = plan.changes.as_slice()
+        else {
+            panic!("expected one update, got {:?}", plan.changes);
+        };
+        assert_eq!(changed, &fields(&[("LCSC", "C25804")]));
+
+        footprint.fields.insert("LCSC".into(), "C25804".into());
+        let synced = plan_sync("netlist", &design, &board_with(vec![footprint]));
+        assert_eq!(synced.status, PlanStatus::Noop, "{:?}", synced.changes);
+    }
+
+    fn field_item(name: &str, text: &str) -> prost_types::Any {
+        use konnect_ipc::gen::kiapi;
+        let field = kiapi::board::types::Field {
+            id: None,
+            name: name.to_string(),
+            text: Some(kiapi::board::types::BoardText {
+                text: Some(kiapi::common::types::Text {
+                    text: text.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            visible: false,
+        };
+        konnect_ipc::builders::pack_any(&field, "kiapi.board.types.Field")
+    }
+
+    fn instance_fields(
+        footprint: &konnect_ipc::gen::kiapi::board::types::FootprintInstance,
+    ) -> BTreeMap<String, String> {
+        board_footprint_from_instance(footprint).unwrap().fields
+    }
+
+    /// The board side reads Datasheet, Description and every user field.
+    #[test]
+    fn the_board_snapshot_reads_every_footprint_field() {
+        use konnect_ipc::gen::kiapi;
+
+        let mut footprint = built_0603(BTreeMap::new());
+        set_field_text(&mut footprint.datasheet_field, "Datasheet", "https://ds");
+        set_field_text(&mut footprint.description_field, "Description", "cap");
+        footprint
+            .definition
+            .as_mut()
+            .unwrap()
+            .items
+            .push(field_item("LCSC", "C1"));
+        footprint.id = Some(kiapi::common::types::Kiid { value: "k".into() });
+
+        assert_eq!(
+            instance_fields(&footprint),
+            fields(&[
+                ("Datasheet", "https://ds"),
+                ("Description", "cap"),
+                ("LCSC", "C1")
+            ])
+        );
+    }
+
+    fn built_0603(
+        fields: BTreeMap<String, String>,
+    ) -> konnect_ipc::gen::kiapi::board::types::FootprintInstance {
+        let part = prepare_footprint_source(include_str!(
+            "../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+        ))
+        .unwrap();
+        let addition = PlannedChange::Add {
+            reference: "C1".into(),
+            value: "100n".into(),
+            footprint_id: STOCK_0603.into(),
+            symbol_path: "/c1-uuid".into(),
+            dnp: false,
+            pad_nets: BTreeMap::new(),
+            fields,
+            position: Point { x: 10.0, y: 20.0 },
+        };
+        let item = build_added_footprint(&addition, &part, &BTreeMap::new()).unwrap();
+        konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+            .unwrap()
+    }
+
+    /// A new footprint carries every schematic field, as GUI F8 adds them:
+    /// user fields hidden on the footprint's Fab layer at its origin.
+    #[test]
+    fn an_added_footprint_carries_every_symbol_field() {
+        use konnect_ipc::gen::kiapi;
+
+        let mut footprint = built_0603(fields(&[
+            ("Datasheet", "https://ds"),
+            ("Description", "cap"),
+            ("LCSC", "C1"),
+        ]));
+        footprint.id = Some(kiapi::common::types::Kiid { value: "k".into() });
+
+        assert_eq!(
+            instance_fields(&footprint),
+            fields(&[
+                ("Datasheet", "https://ds"),
+                ("Description", "cap"),
+                ("LCSC", "C1")
+            ])
+        );
+        let lcsc = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| konnect_ipc::builders::any_is(item, "kiapi.board.types.Field"))
+            .map(|item| kiapi::board::types::Field::decode(item.value.as_slice()).unwrap())
+            .find(|field| field.name == "LCSC")
+            .unwrap();
+        assert!(!lcsc.visible);
+        let text = lcsc.text.unwrap();
+        assert_eq!(text.layer, kiapi::board::types::BoardLayer::BlFFab as i32);
+        let position = text.text.unwrap().position.unwrap();
+        assert_eq!(
+            (position.x_nm, position.y_nm),
+            (10_000_000, 20_000_000),
+            "at the footprint origin"
+        );
+    }
+
+    /// An update rewrites stale field text in place, adds missing fields, and
+    /// leaves board-only fields alone.
+    #[test]
+    fn an_update_writes_each_changed_field_and_keeps_board_only_fields() {
+        use konnect_ipc::gen::kiapi;
+
+        let mut footprint = built_0603(BTreeMap::new());
+        footprint.id = Some(kiapi::common::types::Kiid { value: "k".into() });
+        let definition = footprint.definition.as_mut().unwrap();
+        definition.items.push(field_item("LCSC", "stale"));
+        definition.items.push(field_item("Board", "kept"));
+        let item =
+            konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+        let change = PlannedChange::Update {
+            kiid: "k".into(),
+            reference: "C1".into(),
+            value: "100n".into(),
+            symbol_path: "/c1-uuid".into(),
+            dnp: false,
+            pad_nets: BTreeMap::new(),
+            fields: fields(&[("Datasheet", "https://ds"), ("LCSC", "C1"), ("MPN", "CL10")]),
+            preserve: PreservedBoardState {
+                position: Point { x: 10.0, y: 20.0 },
+                rotation: 0.0,
+                layer: "F.Cu".into(),
+                locked: false,
+            },
+        };
+
+        let updated = update_footprint_item(&item, &change, &BTreeMap::new()).unwrap();
+        let updated =
+            kiapi::board::types::FootprintInstance::decode(updated.value.as_slice()).unwrap();
+
+        assert_eq!(
+            instance_fields(&updated),
+            fields(&[
+                ("Board", "kept"),
+                ("Datasheet", "https://ds"),
+                ("Description", ""),
+                ("LCSC", "C1"),
+                ("MPN", "CL10"),
+            ])
+        );
+    }
+
     /// Real `kicad-cli sch export netlist` output: `R1` never had a footprint
     /// assigned, so the export carries no `(footprint …)` node for it and
     /// still nets its pin 1 to `C1`. Provenance in
@@ -3162,6 +3643,7 @@ mod tests {
                 ("1".to_string(), "VCC".to_string()),
                 ("2".to_string(), "GND".to_string()),
             ]),
+            fields: BTreeMap::new(),
         }
     }
 
@@ -3183,6 +3665,7 @@ mod tests {
             locked: false,
             dnp: false,
             not_in_schematic: false,
+            fields: BTreeMap::new(),
         }
     }
 
@@ -3228,6 +3711,7 @@ mod tests {
                     locked: true,
                     dnp: false,
                     not_in_schematic: false,
+                    fields: BTreeMap::new(),
                 },
                 BoardFootprint {
                     kiid: "board-only".to_string(),
@@ -3243,6 +3727,7 @@ mod tests {
                     locked: true,
                     dnp: false,
                     not_in_schematic: true,
+                    fields: BTreeMap::new(),
                 },
             ],
             routed_nets: BTreeMap::new(),
@@ -3409,6 +3894,7 @@ mod tests {
             symbol_path: "/root/u1".to_string(),
             dnp: false,
             pad_nets: BTreeMap::from([("1".to_string(), "GND".to_string())]),
+            fields: BTreeMap::new(),
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
                 rotation: 0.0,
@@ -3460,6 +3946,7 @@ mod tests {
             "/root/u2",
             false,
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
+            &BTreeMap::new(),
             &BTreeMap::from([("VCC".to_string(), 3)]),
         )
         .unwrap();
@@ -3551,6 +4038,7 @@ mod tests {
             false,
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .expect_err("an unreadable pad must not pass silently");
         let text = format!("{error:#}");
@@ -3607,6 +4095,7 @@ mod tests {
             symbol_path: "/root/symbol".to_string(),
             dnp: true,
             pad_nets: BTreeMap::from([("1".to_string(), "VCC".to_string())]),
+            fields: BTreeMap::new(),
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
                 rotation: 90.0,
@@ -3664,6 +4153,7 @@ mod tests {
                 locked: false,
                 dnp: false,
                 not_in_schematic: false,
+                fields: BTreeMap::new(),
             }],
             routed_nets: BTreeMap::from([("VCC".to_string(), 1)]),
             bounds: Bounds {
@@ -4744,6 +5234,7 @@ mod tests {
                 .iter()
                 .map(|pad| (pad.to_string(), format!("{reference}-{pad}")))
                 .collect(),
+            fields: BTreeMap::new(),
             position: Point { x: 0.0, y: 0.0 },
         }
     }
@@ -5776,6 +6267,7 @@ mod tests {
             symbol_path: "/c1-uuid".into(),
             dnp,
             pad_nets: BTreeMap::new(),
+            fields: BTreeMap::new(),
             position: Point { x: 10.0, y: 10.0 },
         };
         let built_dnp = |part: &PreparedFootprint, dnp: bool| {
@@ -5879,6 +6371,7 @@ mod tests {
             symbol_path: symbol_path.to_string(),
             dnp: false,
             pad_nets: BTreeMap::from([("1".to_string(), net.to_string())]),
+            fields: BTreeMap::new(),
         }
     }
 
@@ -5982,10 +6475,9 @@ mod tests {
             .any(|diagnostic| diagnostic.code == "footprint_id_changed"));
     }
 
-    /// A library footprint built for the front would land on the back with
-    /// front-side pads, so a back-side replacement is refused, not guessed.
+    /// GUI F8 replaces a back-side footprint too, keeping it on the back.
     #[test]
-    fn a_back_side_replacement_is_a_conflict() {
+    fn a_back_side_footprint_is_replaced_on_the_back() {
         let mut footprint = swapped_r1();
         footprint.layer = "B.Cu".to_string();
         let plan = plan_sync_with(
@@ -5995,11 +6487,123 @@ mod tests {
             REPLACE,
         );
 
-        assert_eq!(plan.status, PlanStatus::Conflict);
-        assert!(plan
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "footprint_replace_back_side"));
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        let [PlannedChange::Replace { preserve, .. }] = plan.changes.as_slice() else {
+            panic!("expected one replacement, got {:?}", plan.changes);
+        };
+        assert_eq!(preserve.layer, "B.Cu");
+        assert_eq!(preserve.rotation, 90.0);
+    }
+
+    /// The replacement is the library footprint flipped to the back, as
+    /// `ExchangeFootprint` flips it: every pad and drawing on a back layer,
+    /// side-specific text mirrored, at the old position and orientation.
+    #[test]
+    fn a_back_side_replacement_is_built_flipped_at_the_old_pose() {
+        use kiapi::board::types::BoardLayer;
+        use konnect_ipc::gen::kiapi;
+
+        let source = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
+        let part = prepare_footprint_source(source).unwrap();
+        let mut component = resistor("R1", "/sheet/existing");
+        component.footprint_id = "Capacitor_SMD:C_0603_1608Metric".to_string();
+        let design = ExportedDesign {
+            components: vec![component],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        };
+        let mut old = swapped_r1();
+        old.position = Point { x: 12.0, y: 34.0 };
+        old.layer = "B.Cu".to_string();
+        let board = board_with(vec![old]);
+        let plan = plan_sync_with("netlist", &design, &board, REPLACE);
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        let snapshot = LiveSnapshot {
+            state: board.clone(),
+            staging: StagingEvidence {
+                measured: true,
+                unavailable: Vec::new(),
+            },
+            items: BTreeMap::from([(
+                "R1-kiid".to_string(),
+                konnect_ipc::builders::pack_any(
+                    &kiapi::board::types::FootprintInstance::default(),
+                    "kiapi.board.types.FootprintInstance",
+                ),
+            )]),
+            net_codes: BTreeMap::new(),
+            document: Default::default(),
+        };
+        let prepared = BTreeMap::from([("Capacitor_SMD:C_0603_1608Metric".to_string(), part)]);
+
+        let (creates, _, deletes) = build_mutation_items(&plan, &prepared, &snapshot).unwrap();
+
+        assert_eq!(deletes, ["R1-kiid"]);
+        let created =
+            kiapi::board::types::FootprintInstance::decode(creates[0].value.as_slice()).unwrap();
+        let front = |layer: i32| {
+            matches!(
+                BoardLayer::try_from(layer).unwrap(),
+                BoardLayer::BlFCu
+                    | BoardLayer::BlFMask
+                    | BoardLayer::BlFPaste
+                    | BoardLayer::BlFSilkS
+                    | BoardLayer::BlFCrtYd
+                    | BoardLayer::BlFFab
+            )
+        };
+        let definition = created.definition.as_ref().unwrap();
+        let mut pads = 0;
+        for item in &definition.items {
+            if konnect_ipc::builders::any_is(item, "kiapi.board.types.Pad") {
+                pads += 1;
+                let stack = kiapi::board::types::Pad::decode(item.value.as_slice())
+                    .unwrap()
+                    .pad_stack
+                    .unwrap();
+                assert!(stack.layers.contains(&(BoardLayer::BlBCu as i32)));
+                assert!(!stack.layers.iter().any(|layer| front(*layer)), "{stack:?}");
+            } else if konnect_ipc::builders::any_is(item, "kiapi.board.types.BoardGraphicShape") {
+                let shape =
+                    kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).unwrap();
+                assert!(!front(shape.layer), "{shape:?}");
+            } else if konnect_ipc::builders::any_is(item, "kiapi.board.types.BoardText") {
+                let text = kiapi::board::types::BoardText::decode(item.value.as_slice()).unwrap();
+                assert!(!front(text.layer), "{text:?}");
+                assert!(text.text.unwrap().attributes.unwrap().mirrored);
+            }
+        }
+        assert_eq!(pads, 2);
+        let reference = created
+            .reference_field
+            .as_ref()
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap();
+        assert!(!front(reference.layer));
+        assert!(
+            reference
+                .text
+                .as_ref()
+                .unwrap()
+                .attributes
+                .as_ref()
+                .unwrap()
+                .mirrored
+        );
+        let built = board_footprint_from_instance(&kiapi::board::types::FootprintInstance {
+            id: Some(kiapi::common::types::Kiid {
+                value: "new".into(),
+            }),
+            ..created
+        })
+        .unwrap();
+        assert_eq!(built.layer, "B.Cu");
+        assert!((built.position.x - 12.0).abs() < 1e-6);
+        assert!((built.position.y - 34.0).abs() < 1e-6);
+        assert_eq!(built.rotation, 90.0);
+        assert!(built.locked);
     }
 
     /// The tool default replaces, as the GUI does; deletion stays opt-in.
