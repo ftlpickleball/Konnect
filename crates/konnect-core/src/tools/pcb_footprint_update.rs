@@ -1759,7 +1759,9 @@ fn readable_property_angle(degrees: f64) -> f64 {
     angle
 }
 
-fn mirror_pad(pad: &konnect_ipc::IpcPadDefinition) -> Result<konnect_ipc::IpcPadDefinition> {
+pub(crate) fn mirror_pad(
+    pad: &konnect_ipc::IpcPadDefinition,
+) -> Result<konnect_ipc::IpcPadDefinition> {
     let mut mirrored = pad.clone();
     mirrored.y = -mirrored.y;
     mirrored.rotation = -mirrored.rotation;
@@ -1771,7 +1773,7 @@ fn mirror_pad(pad: &konnect_ipc::IpcPadDefinition) -> Result<konnect_ipc::IpcPad
     Ok(mirrored)
 }
 
-fn mirror_graphic(
+pub(crate) fn mirror_graphic(
     graphic: &konnect_ipc::IpcGraphicDefinition,
 ) -> Result<konnect_ipc::IpcGraphicDefinition> {
     use konnect_ipc::IpcGraphicDefinition as Graphic;
@@ -1882,7 +1884,7 @@ fn flip_layer_name(layer: &str) -> Result<String> {
     Ok(flipped.to_string())
 }
 
-fn is_side_specific_layer(layer: i32) -> bool {
+pub(crate) fn is_side_specific_layer(layer: i32) -> bool {
     use kiapi::board::types::BoardLayer;
 
     matches!(
