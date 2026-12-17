@@ -4990,7 +4990,7 @@ fn build_graphic_child(
             width,
             filled,
         } => {
-            let transformed: Vec<_> = points.iter().map(|node| node.map(&xf)).collect();
+            let transformed: Vec<_> = points.iter().map(|node| node.map(xf)).collect();
             builders::pack_any(
                 &builders::board_polygon_nodes(layer, *width, *filled, &[transformed]),
                 SHAPE,
@@ -6377,10 +6377,6 @@ mod footprint_graphics_tests {
             .collect()
     }
 
-    /// Courtyard rect + silk line + fab text at rotation 90 must come out on
-    /// their own layers, at absolute board coordinates rotated with the part.
-    ///
-    /// transform_pad at 90°: (lx, ly) → (x + ly, y − lx).
     /// KiCad compares a circle's end point, not just its radius, against the
     /// library, so the end must rotate with the part.
     #[test]
@@ -6393,16 +6389,27 @@ mod footprint_graphics_tests {
             filled: false,
         }];
         let fp = build(&graphics, 100.0, 50.0, 180.0);
-        let geometry = shapes(&fp)[0].shape.as_ref().unwrap().geometry.clone().unwrap();
+        let geometry = shapes(&fp)[0]
+            .shape
+            .as_ref()
+            .unwrap()
+            .geometry
+            .clone()
+            .unwrap();
         let kiapi::common::types::graphic_shape::Geometry::Circle(c) = geometry else {
             panic!("expected Circle geometry, got {geometry:?}");
         };
-        let (ex, ey) = konnect_sexp::geometry::transform_pad(0.75, 0.0, 100.0, 50.0, 180.0);
         let radius_point = c.radius_point.unwrap();
-        assert_eq!(radius_point.x_nm, crate::builders::mm_to_nm(ex));
-        assert_eq!(radius_point.y_nm, crate::builders::mm_to_nm(ey));
+        assert_eq!(
+            (radius_point.x_nm, radius_point.y_nm),
+            (99_250_000, 50_000_000)
+        );
     }
 
+    /// Courtyard rect + silk line + fab text at rotation 90 must come out on
+    /// their own layers, at absolute board coordinates rotated with the part.
+    ///
+    /// transform_pad at 90°: (lx, ly) → (x + ly, y − lx).
     #[test]
     fn rotation_90_pretransforms_graphics_to_absolute_board_space() {
         let graphics = vec![
