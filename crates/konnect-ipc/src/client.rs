@@ -2473,7 +2473,7 @@ impl KiCadIpcClient {
 
     /// Begin a commit (undo group).
     pub fn begin_commit(&self) -> Result<String> {
-        let cmd = kiapi::common::commands::BeginCommit {};
+        let cmd = kiapi::common::commands::BeginCommit { header: None };
         let response_any = self.send_command(&cmd, "kiapi.common.commands.BeginCommit")?;
         let response: kiapi::common::commands::BeginCommitResponse =
             unpack_required(response_any, "BeginCommit")?;
@@ -2500,6 +2500,7 @@ impl KiCadIpcClient {
             }),
             action: action as i32,
             message: message.to_string(),
+            header: None,
         };
         let _: kiapi::common::commands::EndCommitResponse = unpack_required(
             self.send_command(&cmd, "kiapi.common.commands.EndCommit")?,
@@ -4155,6 +4156,7 @@ impl KiCadIpcClient {
                     solder_mask_settings: overrides.solder_mask_margin.map(|margin| {
                         kiapi::board::types::SolderMaskOverrides {
                             solder_mask_margin: Some(crate::builders::distance(margin)),
+                            expose_copper: false,
                         }
                     }),
                     solder_paste_settings: (overrides.solder_paste_margin.is_some()
@@ -4199,6 +4201,10 @@ impl KiCadIpcClient {
                     locked: kiapi::common::types::LockedState::LsUnlocked as i32,
                     copper_clearance_override: overrides.clearance.map(crate::builders::distance),
                     pad_to_die_length: overrides.die_length.map(crate::builders::distance),
+                    fab_property: pad
+                        .fab_property
+                        .unwrap_or(kiapi::board::types::PadFabricationProperty::PfpNone)
+                        as i32,
                     ..Default::default()
                 };
                 crate::builders::pack_any(&item, "kiapi.board.types.Pad")
@@ -4762,7 +4768,7 @@ fn pad_primitive(graphic: &IpcGraphicDefinition) -> kiapi::board::types::BoardGr
             width,
             filled,
             ..
-        } => builders::board_polygon(layer, *width, *filled, std::slice::from_ref(points)),
+        } => builders::board_polygon_nodes(layer, *width, *filled, std::slice::from_ref(points)),
         IpcGraphicDefinition::Text { .. } => {
             unreachable!("the pad parser accepts no text primitive")
         }
@@ -4993,9 +4999,9 @@ fn build_graphic_child(
             width,
             filled,
         } => {
-            let transformed: Vec<(f64, f64)> = points.iter().map(|p| xf(*p)).collect();
+            let transformed: Vec<_> = points.iter().map(|node| node.map(&xf)).collect();
             builders::pack_any(
-                &builders::board_polygon(layer, *width, *filled, &[transformed]),
+                &builders::board_polygon_nodes(layer, *width, *filled, &[transformed]),
                 SHAPE,
             )
         }

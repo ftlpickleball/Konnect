@@ -304,9 +304,35 @@ pub(crate) fn extract_pad_definitions(
                 anchor_shape,
                 primitives,
                 overrides: pad_overrides(pad)?,
+                fab_property: pad_fab_property(pad)?,
             })
         })
         .collect()
+}
+
+fn pad_fab_property(
+    pad: &konnect_sexp::SexpNode,
+) -> anyhow::Result<Option<konnect_ipc::gen::kiapi::board::types::PadFabricationProperty>> {
+    use konnect_ipc::gen::kiapi::board::types::PadFabricationProperty as Fab;
+    let Some(property) = pad.find("property") else {
+        return Ok(None);
+    };
+    if property.children().map_or(0, |children| children.len()) != 2 {
+        anyhow::bail!("pad 'property' must name exactly one fabrication property");
+    }
+    // Tokens from KiCad 10 `PCB_IO_KICAD_SEXPR_PARSER::parsePAD`.
+    Ok(Some(match property.get(1).and_then(konnect_sexp::SexpNode::as_str) {
+        Some("pad_prop_bga") => Fab::PfpBga,
+        Some("pad_prop_fiducial_glob") => Fab::PfpFiducialGlobal,
+        Some("pad_prop_fiducial_loc") => Fab::PfpFiducialLocal,
+        Some("pad_prop_testpoint") => Fab::PfpTestpoint,
+        Some("pad_prop_heatsink") => Fab::PfpHeatsink,
+        Some("pad_prop_castellated") => Fab::PfpCastellated,
+        Some("pad_prop_mechanical") => Fab::PfpMechanical,
+        Some("pad_prop_pressfit") => Fab::PfpPressfit,
+        Some("none") => Fab::PfpNone,
+        other => anyhow::bail!("pad property {other:?} is not recognised"),
+    }))
 }
 
 fn chamfered_corners(
@@ -401,18 +427,12 @@ fn custom_pad_shape(
         let point = |tag: &str| graphic_point(primitive, tag, kind);
         shapes.push(match kind {
             "gr_poly" => Graphic::Poly {
-                points: primitive
-                    .find("pts")
-                    .context("custom pad gr_poly has no points")?
-                    .find_all("xy")
-                    .into_iter()
-                    .map(|xy| {
-                        Ok((
-                            xy.get_f64(1).context("gr_poly point has no x")?,
-                            xy.get_f64(2).context("gr_poly point has no y")?,
-                        ))
-                    })
-                    .collect::<anyhow::Result<_>>()?,
+                points: poly_nodes(
+                    primitive
+                        .find("pts")
+                        .context("custom pad gr_poly has no points")?,
+                    "gr_poly",
+                )?,
                 layer: "F.Cu".to_string(),
                 width,
                 filled,
@@ -580,6 +600,42 @@ pub(crate) fn extract_field_placement(source: &str) -> konnect_ipc::IpcFieldPlac
     placement
 }
 
+/// The `(xy …)` and `(arc (start)(mid)(end))` nodes of a `(pts …)` list, in order.
+fn poly_nodes(
+    pts: &konnect_sexp::SexpNode,
+    kind: &str,
+) -> anyhow::Result<Vec<konnect_ipc::IpcPolyNode>> {
+    let xy = |node: &konnect_sexp::SexpNode| -> anyhow::Result<(f64, f64)> {
+        Ok((
+            node.get_f64(1)
+                .with_context(|| format!("{kind} point has an invalid X"))?,
+            node.get_f64(2)
+                .with_context(|| format!("{kind} point has an invalid Y"))?,
+        ))
+    };
+    pts.children()
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
+        .map(|node| match node.head() {
+            Some("xy") => Ok(konnect_ipc::IpcPolyNode::Point(xy(node)?)),
+            Some("arc") => {
+                let corner = |tag: &str| {
+                    node.find(tag)
+                        .with_context(|| format!("{kind} arc is missing its {tag}"))
+                        .and_then(xy)
+                };
+                Ok(konnect_ipc::IpcPolyNode::Arc {
+                    start: corner("start")?,
+                    mid: corner("mid")?,
+                    end: corner("end")?,
+                })
+            }
+            other => anyhow::bail!("{kind} point {other:?} is not recognised"),
+        })
+        .collect()
+}
+
 pub(crate) fn extract_graphic_definitions(
     source: &str,
 ) -> anyhow::Result<Vec<konnect_ipc::IpcGraphicDefinition>> {
@@ -639,20 +695,7 @@ fn extract_graphic_definitions_with_properties(
         let pts = poly
             .find("pts")
             .ok_or_else(|| anyhow::anyhow!("footprint fp_poly is missing its (pts …)"))?;
-        let points = pts
-            .children()
-            .unwrap_or_default()
-            .iter()
-            .filter(|node| node.head() == Some("xy"))
-            .map(|node| {
-                Ok((
-                    node.get_f64(1)
-                        .ok_or_else(|| anyhow::anyhow!("footprint fp_poly has an invalid X"))?,
-                    node.get_f64(2)
-                        .ok_or_else(|| anyhow::anyhow!("footprint fp_poly has an invalid Y"))?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let points = poly_nodes(pts, "fp_poly")?;
         graphics.push(Graphic::Poly {
             points,
             layer: graphic_layer(poly, "fp_poly")?,

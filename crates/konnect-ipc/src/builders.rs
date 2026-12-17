@@ -211,6 +211,7 @@ pub fn build_track(
         layer: layer_from_name(layer) as i32,
         net: Some(net(net_name, net_code)),
         parent: None,
+        solder_mask: None,
     }
 }
 
@@ -238,6 +239,7 @@ pub fn build_track_arc(
         layer: layer_from_name(layer) as i32,
         net: Some(net(net_name, net_code)),
         parent: None,
+        solder_mask: None,
     }
 }
 
@@ -300,6 +302,9 @@ pub fn build_via(
         net: Some(net(net_name, net_code)),
         r#type: ViaType::VtThrough as i32,
         parent: None,
+        teardrop: None,
+        zone_layer_overrides: vec![],
+        is_free: false,
     }
 }
 
@@ -343,9 +348,9 @@ pub struct ZoneSpec<'a> {
 /// hand KiCad a fill that ignores every clearance it knows about.
 pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zone {
     use kiapi::board::types::{
-        CopperZoneSettings, IslandRemovalMode, TeardropSettings, TeardropType,
-        ThermalSpokeSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneConnectionSettings,
-        ZoneFillMode, ZoneType,
+        CopperZoneSettings, IslandRemovalMode, ThermalSpokeSettings, ZoneBorderSettings,
+        ZoneBorderStyle, ZoneConnectionSettings, ZoneCornerSmoothingMode, ZoneFillMode,
+        ZoneTeardropSettings, ZoneTeardropType, ZoneType,
     };
 
     let outline = kiapi::common::types::PolySet {
@@ -385,9 +390,11 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
         // Only read when fill_mode is ZFM_HATCHED.
         hatch_settings: None,
         net: Some(net(spec.net_name, net_code)),
-        teardrop: Some(TeardropSettings {
-            r#type: TeardropType::TdtNone as i32,
+        teardrop: Some(ZoneTeardropSettings {
+            r#type: ZoneTeardropType::ZtdtNone as i32,
         }),
+        corner_smoothing: ZoneCornerSmoothingMode::ZcsmNone as i32,
+        corner_radius: None,
     };
 
     kiapi::board::types::Zone {
@@ -493,6 +500,7 @@ fn board_shape(
         id: None, // KiCAD assigns
         locked: kiapi::common::types::LockedState::LsUnlocked as i32,
         parent: None,
+        solder_mask: None,
     }
 }
 
@@ -600,16 +608,38 @@ pub fn board_polygon(
     filled: bool,
     outlines: &[Vec<(f64, f64)>],
 ) -> kiapi::board::types::BoardGraphicShape {
+    let outlines = outlines
+        .iter()
+        .map(|pts| pts.iter().copied().map(crate::IpcPolyNode::from).collect())
+        .collect::<Vec<Vec<_>>>();
+    board_polygon_nodes(layer, width_mm, filled, &outlines)
+}
+
+/// [`board_polygon`] whose outlines may hold arc nodes.
+pub fn board_polygon_nodes(
+    layer: &str,
+    width_mm: f64,
+    filled: bool,
+    outlines: &[Vec<crate::IpcPolyNode>],
+) -> kiapi::board::types::BoardGraphicShape {
+    use kiapi::common::types::poly_line_node::Geometry;
     let polygons = outlines
         .iter()
-        .map(|pts| kiapi::common::types::PolygonWithHoles {
+        .map(|nodes| kiapi::common::types::PolygonWithHoles {
             outline: Some(kiapi::common::types::PolyLine {
-                nodes: pts
+                nodes: nodes
                     .iter()
-                    .map(|&(x, y)| kiapi::common::types::PolyLineNode {
-                        geometry: Some(kiapi::common::types::poly_line_node::Geometry::Point(
-                            vec2(x, y),
-                        )),
+                    .map(|node| kiapi::common::types::PolyLineNode {
+                        geometry: Some(match *node {
+                            crate::IpcPolyNode::Point((x, y)) => Geometry::Point(vec2(x, y)),
+                            crate::IpcPolyNode::Arc { start, mid, end } => {
+                                Geometry::Arc(kiapi::common::types::ArcStartMidEnd {
+                                    start: Some(vec2(start.0, start.1)),
+                                    mid: Some(vec2(mid.0, mid.1)),
+                                    end: Some(vec2(end.0, end.1)),
+                                })
+                            }
+                        }),
                     })
                     .collect(),
                 closed: true,
